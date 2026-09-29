@@ -99,6 +99,9 @@ def parse_args():
         help="遇到关闭任务点时的行为: retry-重试, ask-询问, continue-继续"
     )
     parser.add_argument(
+        "--video-only", action="store_true",
+        help="只看视频：跳过文档/阅读/章节测验，只刷视频任务点（可配合 --exam-take 用）"),
+    parser.add_argument(
         "--all-courses",
         action="store_true",
         help="忽略 course_list，直接处理全部课程（并且不再弹出「请手动输入课程ID」的交互提示）",
@@ -334,6 +337,7 @@ def init_config():
     common_config["_list_courses"] = bool(getattr(args, "list_courses", False))
     common_config["_exam_only"] = bool(getattr(args, "exam_only", False))
     common_config["_all_courses"] = bool(getattr(args, "all_courses", False))
+    common_config["_video_only"] = bool(getattr(args, "video_only", False))
     common_config["_exam_take"] = bool(getattr(args, "exam_take", False))
     common_config["_exam_submit"] = bool(getattr(args, "exam_submit", False))
     if getattr(args, "exam_openc", None):
@@ -493,8 +497,20 @@ def init_chaoxing(common_config, tiku_config):
     return chaoxing
 
 
+# 只看视频模式的总开关（main() 里按命令行参数赋值）。
+# 用 list 包一层是为了能跨函数修改，又不引入全局声明。
+_VIDEO_ONLY = [False]
+
+
 def process_job(chaoxing: Chaoxing, course:dict, job:dict, job_info:dict, speed:float) -> StudyResult:
     """处理单个任务点"""
+    # 【只看视频模式】--video-only 时，非视频任务点直接跳过。
+    # 返回 SUCCESS 而不是 ERROR：这是"按你的要求不做"，不是失败，
+    # 免得日志里刷一堆吓人的异常。
+    if _VIDEO_ONLY[0] and job["type"] != "video":
+        logger.info("只看视频模式：跳过 {} 任务（章节：{}）".format(
+            job["type"], course.get("title", "")))
+        return StudyResult.SUCCESS
     # 视频任务
     if job["type"] == "video":
         logger.trace(f"识别到视频任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
@@ -916,6 +932,9 @@ def main():
             return
 
         # 开始学习
+        _VIDEO_ONLY[0] = bool(common_config.get("_video_only"))
+        if _VIDEO_ONLY[0]:
+            logger.warning("【只看视频模式】已开启：文档 / 阅读 / 章节测验一律跳过")
         logger.info(f"课程列表过滤完毕, 当前课程任务数量: {len(course_task)}")
         for course in course_task:
             process_course(chaoxing, course, common_config)

@@ -103,6 +103,9 @@ echo     [4] 视频 + 章节答题 + 考试   一并完成 + 自动交卷
 echo         同上，但答完直接提交，不再等你核对
 echo         ※ 每场只有一次提交机会，进考场即开始计时，确认再选
 echo.
+echo     [5] 只看视频（跳过文档 / 阅读 / 章节测验）
+echo         只刷视频任务点，适合先把视频时长刷满再单独处理测验
+echo.
 echo     [0] 退出
 echo  ----------------------------------------------------------------
 echo    ^* 用得顺手的话，来给项目点个 Star 吧（不点也完全不影响使用）:
@@ -119,6 +122,10 @@ if "%MODE%"=="3" (
 )
 if "%MODE%"=="4" (
     set "EXTRA_ARG=--exam-take --exam-submit"
+    goto PICK_VIDEO
+)
+if "%MODE%"=="5" (
+    set "EXTRA_ARG=--video-only"
     goto PICK_VIDEO
 )
 if "%MODE%"=="2" goto PICK_EXAM

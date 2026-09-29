@@ -354,7 +354,16 @@ class Tiku:
             answer = self._query(q_info)
             if answer:
                 answer = answer.strip()
-                cache_dao.add_cache(q_info['title'], answer)
+                # 【2026-09-23 关键修复】只有"可信来源"的答案才写进缓存。
+                # 踩到的坑：AI 的答案也被写进了 cache.json，于是
+                #   第一次 AI 答（约 88% 准，可能错）-> 错误答案被永久冻结
+                #   以后每次遇到同一题 -> 缓存秒答（200ms/题）-> 再也没机会纠正
+                # 实测后果：隋唐史整场考试 19 道题全靠缓存秒答、1 分钟交卷、只考了 71 分，
+                # 而 AI 从头到尾没被问到 —— 花在优化 AI 上的功夫全落空了。
+                # 所以 AI 类把 CACHE_RESULTS 置 False：它的答案每次都重新问，
+                # 关闭思考模式后一问约 ¥0.0001，代价可以忽略。
+                if getattr(self, "CACHE_RESULTS", True):
+                    cache_dao.add_cache(q_info['title'], answer)
                 logger.info(f"从{self.name}获取答案：{q_info['title']} -> {answer}")
                 if check_answer(answer, q_info['type'], self):
                     return answer
@@ -792,6 +801,19 @@ _AI_FATAL_WORDS = ("insufficient", "quota", "balance", "authentication",
 
 
 class AI(_AnswerNormalizeMixin, Tiku):
+    """
+    AI 大模型答题。
+
+    【CACHE_RESULTS = False 是刻意设的，别改回去】
+    项目原来的逻辑是"任何来源的答案都写进 cache.json"，于是 AI 偶尔答错的答案
+    会被永久冻结成标准答案，以后同一题全部走缓存秒答、再也没机会纠正。
+    实测：隋唐史整场考试 19 题全靠缓存秒答、1 分钟交卷、只考 71 分，
+    AI 一次都没被问到。
+    所以 AI 的答案不落缓存 —— 每次重新问（关掉思考后一问约 ¥0.0001，可忽略），
+    缓存只保留题库那类更可信的来源。
+    """
+
+    CACHE_RESULTS = False
     """
     AI 大模型答题实现（任意 OpenAI 兼容接口）。
 

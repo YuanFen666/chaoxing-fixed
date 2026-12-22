@@ -53,10 +53,19 @@ Say 'boot'
 function Show-Console {
     Say 'click:open'
     try {
-        $sh = New-Object -ComObject WScript.Shell
-        if ($sh.AppActivate($WinTitle)) { return }
-    } catch {}
-    try { Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $Launcher + '"') } catch {}
+        $r = Invoke-RestMethod -Uri ('http://127.0.0.1:' + $Port + '/api/haswin') -TimeoutSec 3
+        if ($r.exists) {
+            $f = Invoke-RestMethod -Uri ('http://127.0.0.1:' + $Port + '/api/focus') -Method Post `
+                -ContentType 'application/json' -Body '{}' -TimeoutSec 3
+            if ($f.ok) { Say 'click:focused'; return }
+            $sh = New-Object -ComObject WScript.Shell
+            if ($r.pid -and $sh.AppActivate([int]$r.pid)) { Say 'click:activated'; return }
+            if ($sh.AppActivate($WinTitle)) { Say 'click:activated-title'; return }
+            Say 'click:focus-failed'
+            return
+        }
+    } catch { Say ('ERR haswin ' + $_.Exception.Message) }
+    try { Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $Launcher + '"') } catch { Say ('ERR launch ' + $_.Exception.Message) }
 }
 
 function Do-Quit {

@@ -84,6 +84,34 @@ Function Listening()
   On Error GoTo 0
 End Function
 
+Function FocusWindow()
+  ' 让服务端按精确窗口句柄恢复并置前，避免 AppActivate 的模糊标题匹配
+  Dim req, ok, body
+  FocusWindow = False
+  ok = False
+  On Error Resume Next
+  Set req = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+  If Err.Number <> 0 Then
+    Err.Clear
+    Set req = CreateObject("Microsoft.XMLHTTP")
+  End If
+  If Err.Number = 0 Then ok = True
+  Err.Clear
+  If ok Then
+    req.Open "POST", "http://127.0.0.1:" & port & "/api/focus", False
+    req.setRequestHeader "Content-Type", "application/json"
+    req.Send "{}"
+    If Err.Number = 0 Then
+      If req.Status = 200 Then
+        body = Replace(req.ResponseText, " ", "")
+        If InStr(body, """ok"":true") > 0 Then FocusWindow = True
+      End If
+    End If
+  End If
+  Err.Clear
+  On Error GoTo 0
+End Function
+
 Say "--- launch requested"
 
 If Not fso.FileExists(py) Then Say "ERROR python missing: " & py : WScript.Quit 1
@@ -143,19 +171,24 @@ Dim winTitle
 winTitle = ChrW(32593) & ChrW(35838) & ChrW(25511) & ChrW(21046) & ChrW(21488)
 focused = HasWindow()
 If focused Then
-  On Error Resume Next
-  ws.AppActivate winTitle
-  Err.Clear
-  On Error GoTo 0
+  If FocusWindow() Then
+    Say "window already open -> focused"
+  Else
+    On Error Resume Next
+    ws.AppActivate winTitle
+    Err.Clear
+    On Error GoTo 0
+    Say "window already open -> activated"
+  End If
 End If
-If focused Then
-  Say "window already open -> activated"
-ElseIf fso.FileExists(edge) Then
-  Dim prof
-  prof = ws.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\ChaoxingUI"
-  ws.Run """" & edge & """ --app=" & url & " --user-data-dir=""" & prof & """ --window-size=1320,1140 --force-dark-mode", 1, False
-  Say "opened edge app window"
-Else
-  ws.Run url, 1, False
-  Say "opened default browser"
+If Not focused Then
+  If fso.FileExists(edge) Then
+    Dim prof
+    prof = ws.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\ChaoxingUI"
+    ws.Run """" & edge & """ --app=" & url & " --user-data-dir=""" & prof & """ --window-size=1320,1140 --force-dark-mode", 1, False
+    Say "opened edge app window"
+  Else
+    ws.Run url, 1, False
+    Say "opened default browser"
+  End If
 End If

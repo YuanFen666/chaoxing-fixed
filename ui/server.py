@@ -1011,21 +1011,67 @@ def open_window() -> dict:
 
 
 def _visible_window(title: str) -> int:
-    """按标题找「可见」顶层窗口；Edge 会留一个同名的隐藏窗口，FindWindow 会误命中。"""
+    """找我们自己的控制台 Edge 应用窗口。
+
+    必须同时满足：顶层窗口可见、标题与 title 完全相同、所属进程是 msedge.exe。
+    以前用「标题包含 title」做子串匹配，结果 DeepSeekRuntime 的窗口标题只要带
+    「网课控制台」就会被当成控制台已经开着，启动器于是只去 AppActivate 而不再开窗。
+    Edge 会留一个同名的隐藏窗口，所以 IsWindowVisible 也不能省。
+    """
     try:
         import ctypes
         from ctypes import wintypes
         u = ctypes.windll.user32
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k.CloseHandle.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        u.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
+        ]
+        u.GetWindowTextW.restype = ctypes.c_int
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.IsWindowVisible.restype = wintypes.BOOL
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
         out = []
+        want = title.strip()
+
+        def _is_msedge(hwnd) -> bool:
+            pid = wintypes.DWORD(0)
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return False
+            h = k.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = wintypes.DWORD(len(buf))
+                if not k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    return False
+                return os.path.basename(buf.value).lower() == "msedge.exe"
+            finally:
+                k.CloseHandle(h)
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _cb(hwnd, _lparam):
+            if not u.IsWindowVisible(hwnd):
+                return True
             buf = ctypes.create_unicode_buffer(512)
             u.GetWindowTextW(hwnd, buf, 512)
-            if title in buf.value and u.IsWindowVisible(hwnd):
-                out.append(hwnd)
-                return False
-            return True
+            if buf.value.strip() != want:
+                return True
+            if not _is_msedge(hwnd):
+                return True
+            out.append(hwnd)
+            return False
 
         u.EnumWindows(_cb, 0)
         return int(out[0]) if out else 0
@@ -1033,18 +1079,42 @@ def _visible_window(title: str) -> int:
         return 0
 
 
+def _window_pid(hwnd: int) -> int:
+    """取窗口所属进程 PID（给托盘精确激活用）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        u.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
+        ]
+        pid = wintypes.DWORD(0)
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def focus_window() -> dict:
+    """把已存在的控制台窗口唤到前台；不递归调用启动器。"""
+    hwnd = _visible_window("网课控制台")
+    if not hwnd:
+        return {"ok": False, "exists": False, "msg": "没有找到控制台窗口"}
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        u.ShowWindow(hwnd, 9)          # SW_RESTORE
+        u.SetForegroundWindow(hwnd)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "exists": True, "msg": repr(e)}
+    return {"ok": True, "exists": True, "how": "focus", "pid": _window_pid(hwnd)}
+
+
 def focus_or_open() -> dict:
     """窗口还在就唤到前台；被关了就让启动器再开一个（走 VBS 这条路才开得出来）。"""
-    hwnd = _visible_window("网课控制台")
-    if hwnd:
-        try:
-            import ctypes
-            u = ctypes.windll.user32
-            u.ShowWindow(hwnd, 9)          # SW_RESTORE
-            u.SetForegroundWindow(hwnd)
-            return {"ok": True, "how": "focus"}
-        except Exception:  # noqa: BLE001
-            pass
+    r = focus_window()
+    if r.get("ok"):
+        return r
     vbs = ROOT / "配置" / "启动网课UI.vbs"
     try:
         os.startfile(str(vbs))   # 走 ShellExecute，等同双击，子进程不受本进程 job 牵连
@@ -1477,7 +1547,9 @@ class Handler(BaseHTTPRequestHandler):
             out["ok"] = True
             return self._json(out)
         if path == "/api/haswin":
-            return self._json({"ok": True, "exists": bool(_visible_window("网课控制台"))})
+            hwnd = _visible_window("网课控制台")
+            return self._json({"ok": True, "exists": bool(hwnd),
+                               "pid": _window_pid(hwnd) if hwnd else 0})
         if path == "/api/quit":
             threading.Thread(target=lambda: (time.sleep(0.4),
                                              _shutdown("页面点了退出")),
@@ -1531,6 +1603,8 @@ class Handler(BaseHTTPRequestHandler):
                                "sync": sync_status()})
         if path == "/api/open":
             return self._json({"ok": True, "msg": "窗口由托盘负责唤回"})
+        if path == "/api/focus":
+            return self._json(focus_window())
         if path == "/api/relay":
             act = (body or {}).get("action") or "status"
             if act == "start":

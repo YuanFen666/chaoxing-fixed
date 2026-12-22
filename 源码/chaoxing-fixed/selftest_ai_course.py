@@ -218,33 +218,33 @@ def main():
 
     # ---- 章节名（2026-11-11 新增）----
     # 实测：文科物理 74 道真卷题，题面多一行「章节：7.4 共振现象」→ 93.2% vs 90.5%。
-    chain, seen = build()
+    chain, _, seen = build()
     chain.query({"title": "题干", "options": OPTIONS, "type": "single",
                  "course": COURSE, "chapter": CHAP})
     u = users(seen)[0]
     report("章节：课程名和章节名两行都在",
            u.startswith("课程：{}\n章节：{}\n题目：".format(COURSE, CHAP)), repr(u[:44]))
 
-    chain, seen = build()
+    chain, _, seen = build()
     chain.query({"title": "题干", "options": OPTIONS, "type": "single", "chapter": CHAP})
     u = users(seen)[0]
     report("只有章节名时也能单独成行", u.startswith("章节：{}\n题目：".format(CHAP)), repr(u[:34]))
     report("只有章节名时不出现空的「课程：」行", "课程：" not in u, repr(u[:20]))
 
     for val in (None, "", "   "):
-        chain, seen = build()
+        chain, _, seen = build()
         chain.query({"title": "题干", "options": OPTIONS, "type": "single",
                      "course": COURSE, "chapter": val})
         u = users(seen)[0]
         report("章节名是 {!r} 时不加这一行".format(val),
                u.startswith("课程：{}\n题目：".format(COURSE)) and "章节：" not in u, repr(u[:30]))
 
-    chain, seen = build()
+    chain, _, seen = build()
     chain.query({"title": "题干", "options": OPTIONS, "type": "single", "chapter": "  " + CHAP + "  "})
     u = users(seen)[0]
     report("章节名首尾空白被去掉", u.startswith("章节：{}\n".format(CHAP)), repr(u[:24]))
 
-    chain, seen = build(reply='{"Answer": ["对"]}', conf_extra={"multi_choice_mode": "per_option"})
+    chain, _, seen = build(reply='{"Answer": ["对"]}', conf_extra={"multi_choice_mode": "per_option"})
     chain.query({"title": "题干", "options": OPTIONS, "type": "multiple", "chapter": CHAP})
     us = users(seen)
     report("多选逐项：{} 次调用都带章节名".format(len(us)),

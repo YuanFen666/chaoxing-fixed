@@ -42,9 +42,10 @@ def fake_process_chapter(chaoxing, course, point, speed):
 def sampler(proc, stop_evt):
     # 只统计“正式工作期间”的存活数：
     #  - 线程还没创建出来（run() 之前）不采
+    #  - 线程是逐个 append 再 start 的，没全部创建完之前的中间态不算衰减
     #  - 收尾时队列 shutdown、worker 正常退出不算衰减
     while not stop_evt.is_set() and not proc._stopping:
-        if proc.threads:
+        if len(proc.threads) >= proc.worker_num:
             ALIVE_SAMPLES.append(sum(1 for t in proc.threads if t.is_alive()))
         time.sleep(0.02)
 

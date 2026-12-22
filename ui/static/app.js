@@ -511,6 +511,14 @@ $('#btn-diag').addEventListener('click', loadDiag);
 
 /* ── 开始弹窗 ── */
 let mMode = 'study', mSrc = 'paid';
+function syncSubmitOpt() {
+  const exam = mMode === 'exam' || mMode === 'study+exam';
+  const cb = $('#m-submit');
+  cb.disabled = !exam;
+  $('#m-submit-wrap').style.opacity = exam ? '1' : '.5';
+  $('#m-submit-wrap').style.cursor = exam ? 'pointer' : 'default';
+}
+syncSubmitOpt();
 function openStart() {
   $('#mask').classList.add('on');
   if (!ACCS.length) loadAccounts().then(() => loadModalCourses());
@@ -528,6 +536,7 @@ $('#mask').addEventListener('click', (e) => { if (e.target.id === 'mask') $('#ma
 $$('#seg-mode button').forEach((b) => b.addEventListener('click', () => {
   mMode = b.dataset.v;
   $$('#seg-mode button').forEach((x) => x.classList.toggle('on', x === b));
+  syncSubmitOpt();
 }));
 $$('#seg-src button').forEach((b) => b.addEventListener('click', () => {
   mSrc = b.dataset.v;
@@ -562,7 +571,7 @@ $('#m-go').addEventListener('click', async () => {
   const accounts = accSelected();
   if (!accounts.length) { toast('至少勾一个账号', 'bad'); return; }
   const body = {
-    mode: mMode, source: mSrc, submit: true,
+    mode: mMode, source: mSrc, submit: $('#m-submit').checked,
     ids, accounts, jobs: Number($('#m-jobs').value) || 4,
   };
   $('#m-go').disabled = true;

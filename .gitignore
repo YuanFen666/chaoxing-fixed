@@ -11,6 +11,7 @@ ai-failover.json
 .ms-token.txt
 relay-mode.txt
 exam_state.json
+answer_key.json
 
 # 运行日志（含账号与题目信息）
 *.log

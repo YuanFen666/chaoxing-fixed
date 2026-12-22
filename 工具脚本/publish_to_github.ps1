@@ -61,26 +61,25 @@ if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
 # ---------------------------------------------------------------------------
 Write-Step "拷贝主程序源码（排除构建产物/日志/备份/运行态）"
 $srcDirRe = '(^|\\)(build[^\\]*|dist[^\\]*|__pycache__|logs|\.venv|venv)(\\|$)'
-$srcFileRe = '(\.bak|\.pyc$|\.pyo$|\.exe$|\.log$|\.log\.txt$|\.out\.txt$|^cookies\.txt$|^cache\.json$|^exam_state\.json$|^config\.ini$|^answer_key\.json$)'
+$srcFileRe = '(\.bak|\.pyc$|\.pyo$|\.exe$|\.log$|\.log\.txt$|\.out\.txt$|^cookies\.txt$|^cache\.json$|^exam_state\.json$|^config\.ini$|^answer_key\.json$|^probe_anevol\.py$)'
 Copy-Filtered "$Work\源码\chaoxing-fixed" "$Stage\源码\chaoxing-fixed" $srcDirRe $srcFileRe
 
 Write-Step "拷贝 anevol-bridge"
 Copy-Filtered "$Work\源码\anevol-bridge" "$Stage\源码\anevol-bridge" '(^|\\)(__pycache__|logs)(\\|$)' '(\.bak|\.pyc$|\.exe$|\.log$|^cookies\.txt$|^anevol_token\.txt$|^config\.ini$)'
 
-Write-Step "拷贝工具脚本（只拷脚本与 example，数据/密钥一律不拷）"
-$scriptExt = @('.py', '.ps1', '.mjs', '.vbs', '.bat')
-Get-ChildItem -LiteralPath "$Work\工具脚本" -File -Force | Where-Object {
-  $_.Name -notmatch '^\.' -and $_.Name -notmatch '\.bak' -and ($scriptExt -contains $_.Extension.ToLower() -or $_.Name -eq 'ai-failover.example.json')
-} | ForEach-Object {
-  $content = [System.IO.File]::ReadAllText($_.FullName, [System.Text.Encoding]::UTF8)
-  if ($content.Contains($deskMark) -or $content.Contains('C:\Users\' + $userMark)) { Write-Host "    跳过含本机路径的一次性脚本: $($_.Name)" -ForegroundColor DarkYellow; return }
-  Copy-One $_.FullName (Join-Path "$Stage\工具脚本" $_.Name)
-}
+Write-Step "拷贝工具脚本（显式白名单：只拷运行所需与通用工具）"
+$toolFiles = @(
+  'ai-failover.example.json', 'ai-failover.mjs',
+  'harvest_answer_key.py', 'verify_exe_modules.py',
+  'relay-loop.bat', 'relay_hidden.vbs',
+  'publish_to_github.ps1'
+)
+foreach ($f in $toolFiles) { Copy-One "$Work\工具脚本\$f" "$Stage\工具脚本\$f" }
 
 Write-Step "拷贝网课控制台 ui/（显式白名单）"
 $uiFiles = @(
-  'server.py', 'make_icon.py', 'make_icon_v2.py', 'icon_candidates.py',
-  'menu_wpf.ps1', 'menu.ps1', 'tray_host.ps1', 'tray.py', 'tray_launch.vbs', 'shot-window.ps1',
+  'server.py', 'make_icon_v2.py',
+  'menu_wpf.ps1', 'tray_host.ps1', 'tray.py', 'tray_launch.vbs',
   'static\index.html', 'static\style.css', 'static\app.js', 'static\icon.ico',
   'static\icon-256.png', 'static\icon-512.png', 'static\icon-1024.png'
 )
@@ -92,9 +91,24 @@ Copy-One "$Work\README.md" "$Stage\README.md"
 Copy-One "$Work\.gitignore" "$Stage\.gitignore"
 # 远端独有的 start_chaoxing.bat / config.ini.example / LICENSE 保留不动
 
-# 清理远端历史遗留：运行状态文件与含本机路径的旧脚本（不再发布）
-foreach ($legacy in @('源码/chaoxing-fixed/logs', '源码/chaoxing-fixed/exam_state.json', '工具脚本/analyze_concurrency.py', '工具脚本/analyze_startup.py', '工具脚本/compare_tiku_vs_ai.py')) {
-  & git -C $Stage rm -r --quiet --ignore-unmatch -- $legacy
+# 清理远端历史遗留与已下线的实验脚本（本地原件保留，只是不再发布）
+$legacy = @(
+  '源码/chaoxing-fixed/logs', '源码/chaoxing-fixed/exam_state.json',
+  '源码/chaoxing-fixed/answer_key.json', '源码/chaoxing-fixed/probe_anevol.py',
+  'ui/icon_candidates.py', 'ui/make_icon.py', 'ui/menu.ps1', 'ui/shot-window.ps1',
+  '工具脚本/ab_answer_style.py', '工具脚本/ab_consistency.py', '工具脚本/ab_multi_choice.py',
+  '工具脚本/ab_multi_prompt.py', '工具脚本/ab_thinking.py', '工具脚本/analyze_concurrency.py',
+  '工具脚本/analyze_startup.py', '工具脚本/analyze_tiku_hits.py', '工具脚本/analyze_wrong_answers.py',
+  '工具脚本/anevol_quickcheck.py', '工具脚本/bat_patch_course_status.json', '工具脚本/bat_patch_mode4.json',
+  '工具脚本/bat_patch_mode4b.json', '工具脚本/bat_patch_star.json', '工具脚本/bench_bailian.py',
+  '工具脚本/bench_bailian_choice.py', '工具脚本/compare_models.py', '工具脚本/compare_tiku_vs_ai.py',
+  '工具脚本/patch_bat.ps1', '工具脚本/probe-watch.mjs', '工具脚本/probe_anevol.py', '工具脚本/probe_bailian.py',
+  '工具脚本/probe_bailian_thinking.py', '工具脚本/probe_exam.py', '工具脚本/probe_result.txt',
+  '工具脚本/quality-ab.mjs', '工具脚本/real_exam_save_request.txt', '工具脚本/test_ai_pipeline.py'
+)
+foreach ($path in $legacy) {
+  & git -C $Stage rm -r -f --quiet --ignore-unmatch -- $path
+  if ($LASTEXITCODE -ne 0) { throw "git rm failed: $path" }
 }
 
 # ---------------------------------------------------------------------------

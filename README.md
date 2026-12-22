@@ -1,557 +1,256 @@
-# chaoxing 超星网课自动化（题库链增强版）
+# chaoxing-fixed · 超星网课自动化（题库链增强版）
 
-> ## ⭐ 用之前，先帮我点个 Star
->
-> **[👉 点这里给项目点 Star](https://github.com/YuanFen666/chaoxing-fixed/stargazers)**
->
-> 不点也**完全不影响使用**（功能一模一样，程序里也不会弹窗拦你）——
-> 只是 star 数是这类工具唯一能被看到的「有用」信号，
-> 攒够了才有人愿意继续修 bug、跟平台的改版。
->
-> 📌 本项目基于 **[Samueli924/chaoxing](https://github.com/Samueli924/chaoxing)** 修改，
-> 遵循 **GPL-3.0** 协议（见 [LICENSE](LICENSE)）。按 GPL 的要求，任何人都可以自由使用、
-> 修改和再分发，**我不会也不能附加任何使用限制** —— 所以上面的 star 是「请求」而不是「门槛」。
+基于开源项目 [Samueli924/chaoxing](https://github.com/Samueli924/chaoxing) v3.1.4 改造，遵循 **GPL-3.0** 协议（见 [LICENSE](LICENSE)）。
+
+这个版本把「查题答题」做成一条可配置的多级题库链，补上了多选/特殊题型、考试看板与门槛等待、进度复核、uid 修复、日志轮转等改进，并附带一个本地网页版 **网课控制台**。
+
+> 仓库只包含源码、界面、通用工具与离线自测。**不包含**可执行文件、账号配置、API Key、token、Cookie、日志、题库缓存和任何个人运行数据。
 
 ---
 
-基于开源项目 **[Samueli924/chaoxing](https://github.com/Samueli924/chaoxing)** v3.1.4 改造的版本，
-核心是把「查题答题」做成一条**多级题库链**，并修掉了原版几个会实际影响刷课效果的问题。
+## 功能特性
 
-> 详细排查与实测记录见 **[说明文档.md](说明文档.md)**。
+### 多级题库链
 
-> **2026-12 更新**：新增本地图形界面 `ui/`（网课控制台，详见下文「网课控制台」）；
-> AI 答题链、多选/特殊题型、进度复核、uid 修复与日志轮转等改动已并入主程序，
-> 离线自测扩充到 `selftest_*.py`；`工具脚本/` 新增模型对比、故障转移代理与诊断脚本。
-> 所有账号密码、API Key、token 均不随仓库发布，请使用自己的配置。
+在配置里用 `provider` 指定顺序，例如 `provider = AI,TikuAnevol`。程序按顺序询问，**第一个给出有效答案的胜出**，后面的不再请求；本地缓存永远最先查，不消耗额度。
 
----
-
-## 一、相比原版做了什么
-
-### 1. 三级题库链（核心）
-
-```ini
-provider = AI,TikuAnevol
-```
-
-按顺序询问，**第一个给出有效答案的胜出，后面的不再请求**；前一级没答案就自动落到下一级：
-
-| 级别 | 题库 | 特点 | 实测耗时 |
-|---|---|---|---|
-| 1 | `TikuIcodef` 网课小工具（GO题） | 免费，通用题库 | 0.2 ~ 1.6 秒/题 |
-| 2 | `TikuAnevol` ANEVOL | 需 token，覆盖专业题 | 2.7 ~ 13 秒/题 |
-| 3 | `AI` 任意 OpenAI 兼容大模型 | 前两级都没答案时才调用 | 1.6 秒/题 |
-
-实测：`icodef → ANEVOL` 组合比「只用 ANEVOL」快 **10~20 倍**；
-加上 AI 兜底后，一批 123 道题**全部拿到了答案，0 道落到随机作答**。
-
-顺序可以在 `config.ini` 里任意调整，也可以只用其中一个（写单个类名即可）。
-
-### 2. 网课小工具题库的「1 并发」限制
-
-实测并发请求会被限流：
-
-```json
-{"code":-2,"data":"触发流控限制: 1并发限制"}
-```
-
-而 chaoxing 默认 `jobs = 8`。已用**类级锁把请求整体串行化**（锁一直握到拿到响应为止），
-并把请求间隔默认调到 1.5 秒以摊平突发。自测里用 6 线程并发验证，实际并发数恒为 1。
-
-### 3. 答案归一化（原版会答错的地方）
-
-不同题库返回的答案形式完全不同：
-
-- ANEVOL 返回**选项字母**（`"B"`）—— 原样交回 chaoxing 会被 `clean_res()` 删成空串，
-  导致 `is_subsequence("", 选项)` 恒为真，**永远选中第一个选项**；
-- 网课小工具返回**选项原文**（`"《诗经》"`），多选题用 `#` 连接；
-- 大模型可能返回原文、字母，甚至把 `Answer` 写成字符串而不是列表。
-
-已抽出公共的 `_AnswerNormalizeMixin` 统一处理：字母 ↔ 选项原文互转、单选净化
-（去掉会被 `check_single` 当成多段答案的顿号/逗号）、判断题归一化（正确/错误/√/×）。
-
-### 4. 熔断与限流
-
-| 组件 | 策略 |
-|---|---|
-| ANEVOL | 连续 5 次服务故障熔断 120s（逐级翻倍至 900s）；额度/付费类错误直接停 600s |
-| 网课小工具 | 触发流控退避重试；连续 5 题失败熔断 60s（逐级翻倍至 300s） |
-| AI 兜底 | 请求间隔加锁；连续 5 次失败熔断 300s；鉴权/余额类错误停 600s |
-
-**「题不在题库里」不计入熔断** —— 否则一片冷门题就会把整个题库停掉几分钟。
-
-### 5. 日志分级：没查到 ≠ 调用失败
-
-原版把「某个题库没答上来」记成 `ERROR ... 获取答案失败`，在多级题库链下极具误导性
-（后面早就答出来了）。现在：
-
-| 情况 | 级别 |
-|---|---|
-| 题库没收录该题 | INFO |
-| 链上某一环没答案（中间过程） | DEBUG |
-| 链上某一环服务故障 | WARNING |
-| 链路最终命中 | INFO（`题库链命中：ANEVOL题库`） |
-| **链路全部失守**（唯一该看的 ERROR） | ERROR |
-| 额度/鉴权问题 | ERROR |
-
-### 6. 原版 bug 修复
-
-- **worker 线程自愈**：原版 `log_error` 装饰器会把异常直接掀掉整个 worker 线程，
-  表现是「越跑越慢，最后只能同时看两条视频」。已改为异常转 `ChapterResult.ERROR` 走重试 + 看门狗补位。
-- **题号预处理**：原版用 `^\d+` 去题号，会把 `"1+1等于几？"` 削成 `"+1等于几？"`、
-  `"1921年..."` 削成 `"年..."`，题干变形直接搜不到。已改为「数字后必须跟标点且不超过 3 位」。
-- **字体表打包**：`resource/font_map_table.json` 必须显式打进 exe，否则题干乱码。
-- **带 BOM 的配置文件**：Windows 记事本「另存为 UTF-8」会给文件加 BOM，而 configparser
-  用 `utf8` 读带 BOM 的文件会抛 `MissingSectionHeaderError`（第一段变成 `\ufeff[common]`），
-  现象是**程序一启动就崩**。已全部改用 `utf-8-sig` 读取（带不带 BOM 都能读）。
-- **并发写答案缓存**：`Tiku.query` 每次查询都会 `new` 一个 `CacheDAO()`，而原版把锁挂在**实例**上
-  （`self._lock = threading.RLock()`），等于每个 worker 各持一把锁 = 没锁。8 个 worker 并发答题时
-  多个线程同时 `os.replace()` 抢写 `cache.json`，Windows 上报
-  `[WinError 5] 拒绝访问`（实测日志刷了 10 次），答案是写不进缓存、后面被重复查询。
-  已改为**模块级共享锁** + `os.replace` 退避重试，并新增 `selftest_cache.py` 回归测试。
-  > 这个 bug 一直存在，只是原版题库命中率低、几乎不写缓存，所以从没暴露；
-  > 接了题库链之后命中率接近 100%，缓存写入频率暴增才把它打出来。
-
-### 7. 考试：看板 / 就绪体检 / 进入考场自动答题
-
-启动脚本的考试模式有三档：
-
-| 选项 | 行为 | 命令 |
+| 来源 | 说明 | 配置项 |
 |---|---|---|
-| 1 | 只看考试情况（**只读**，不进考场） | `--exam-only` |
-| 2 | **进考场自动答题，但不交卷**（推荐第一次用） | `--exam-only --exam-take` |
-| 3 | 进考场自动答题 **并自动交卷** | `--exam-only --exam-take --exam-submit` |
+| `AI` | 任意 OpenAI 兼容接口 | `endpoint`、`key`、`model` |
+| `TikuAnevol` | ANEVOL 题库，覆盖专业题 | `tokens` |
+| `TikuIcodef` | 网课小工具题库，免费通用题库 | `icodef_authorization` |
 
-就绪体检会告诉你每场考试能不能考、卡在哪：
+- 顺序可任意调整，也可以只保留其中一个来源；未配置 token/key 的来源会提示并跳过。
+- 命令行 `--provider-order ai|tiku|auto` 可临时切换「AI 优先 / 题库优先 / 按配置原序」，不增删来源。
+- 答案归一化：统一处理选项字母、选项原文、判断题（正确/错误/√/×）以及多选题答案。
+- 熔断与限流：题库或 AI 连续故障时按级别暂停并退避；「题库没收录这道题」不计入熔断。
+- 日志分级：中间环节没命中记 DEBUG/INFO，只有整条链都失败才记 ERROR，额度/鉴权问题单独标出。
 
-```
- 【待完成 2 场】
-  [中国商贸文化] 中国商贸文化   状态: 待做   截止: 105 天 2 小时
-      就绪: × 暂时不能考（无需人脸）
-            原因: 该考试教师已设置章节任务点未完成90%，不能参加考试
-  [中华文化才艺] 中华文化才艺   状态: 待做   截止: 105 天 2 小时
-      就绪: √ 可以考试（无需人脸；需要验证码）
-```
+### 稳定性与原版修复
 
-进入考场后的安全设计（**与参考实现不同，刻意做的保守**）：
+- worker 线程异常转为可重试结果并由看门狗补位，不再因单次异常损失工作线程。
+- 题号预处理只去掉「不超过 3 位的数字 + 标点」前缀，避免把 `1+1等于几`、`1921年...` 这类题干截坏。
+- 配置文件统一用 `utf-8-sig` 读取，兼容 Windows 记事本的 UTF-8 BOM。
+- 答案缓存使用模块级共享锁与 `os.replace` 退避重试，避免多 worker 并发写 `cache.json` 时丢缓存或报拒绝访问。
+- 刷完一门课立即复核进度：仍为 0% 或进度倒退会醒目提示并记 WARNING，复核失败不影响刷课结果。
+- 多选题、特殊题型卡片、会话失效（uid）修复、日志轮转等增强。
 
-- **默认不自动交卷**：逐题作答并用 `tempSave` 逐题保存，答完提示你自己核对后交卷。
-  只有第 3 档且**作答覆盖率达门槛**（默认 90%）才自动交卷；
-- **不覆盖已答的题**：答题卡里显示"已答"的题直接跳过，不会把你自己答过的对题改错；
-- **开考后出错会喊人**：一旦 `phone/start` 成功（计时开始），任何异常都会反复打印
-  「请立刻打开手机/网页继续这场考试」以及剩余时间 —— 绝不让你在不知情的情况下被自动交卷；
-- **开考失败不算消耗机会**：封面页/验证码/开考被拒，都在计时开始之前失败，返回 `ExamAborted`。
+### 考试辅助
 
-实现要点：走的是手机端协议（`exam-ans/exam/phone/*`），提交接口需要
-`get_exam_signature()` 签名与虚拟 `imei`；**滑块验证码**用纯 PIL 模板匹配识别
-（cv2/ddddocr 在源码里保留为可选加速路径，打包进 exe 的只有 PIL，代价约 +4.5MB）。
+- **考试看板**：列出各课程考试、状态与截止倒计时；可配通知渠道推送提醒。
+- **就绪体检**：检查章节任务点门槛、是否已交卷、是否过期等；遇到会自行恢复的聚合延迟会按 `exam_gate_wait` 等待重试。
+- **进入考场作答**：按题库链逐题作答并保存。**默认只保存不交卷**，只有显式开启 `--exam-submit`（或启动脚本里的自动交卷档位）且覆盖率达标才会提交。进入考场会消耗考试机会并开始计时，第一次建议使用只保存模式，核对后再自行交卷。
+- 整卷模式需要 `exam_openc`（来自考试页地址栏的 `openc` 参数），配置模板里有说明。
 
-> ⚠️ **进考场之后的流程（取题/提交）无法离线验证** —— 那部分只能真跑。
-> 所以第一次请用第 2 档（只答不交），核对无误后再用第 3 档。
+### 网课控制台（`ui/`）
 
-> ✅ **更新（2026-09-14）：`openc` 的取法已经摸出来了。**
-> 之前以为「只在浏览器地址栏里、拿不到」，实际是能程序化获取的：
->
-> ```
-> ① GET /visit/stucoursemiddle?courseid=&clazzid=&vc=1&cpi=   （不跟随跳转）
->      → 302 的 Location 里带 enc        （enc 按课程固定，不随会话变）
-> ② GET {host}/mooc-ans/mycourse/studentcourse?courseId=&clazzid=&cpi=&enc=&fromMiddle=1&vc=1
->      → 这个 ~120KB 的课程页，导航链接里就带 openc
-> ```
->
-> 两个坑（都实测踩过）：**host 必须跟 302 给的保持一致**（一般是 `mooc1-2`，
-> 用 `mooc1` 会被拒、只回 800 多字节的「温馨提示」）；**`enc` 和 `openc` 都要带**。
-> 这条链路已经用在「选课界面显示完成度 / 分数」上（见 `源码/chaoxing-fixed/api/progress.py`）。
->
-> 考试那条路目前**仍读 `config.ini` 的 `exam_openc`**（可以照上面的方法自己取一次填进去）。
-> 把它也接成自动取是下一步的事。
+本地网页控制台，把命令行菜单做成浏览器界面：概览、课程与分数、运行日志、答案库、账号、参数配置、体检，以及 AI 故障转移中继的启停与托盘菜单。
 
-> ⚠️ **实测结论（2026-09-11）：整卷模式这条路性价比不高。**
-> 学习通考试的客户端有两种模式，本项目**保存答案这一步只在「单题模式」下验证过**：
->
-> | 模式 | 保存接口 | 本项目 |
-> |---|---|---|
-> | 单题模式 | `reVersionSubmitTestNew` | 已实现、已实测 |
-> | **整卷模式**（一页显示全部题） | `preview-save` + `paperId`/`examCreateUserId`/**`openc`** | **已实现、已端到端实测**（2026-09-15，85 题一次性保存并自动交卷成功，考试状态由「待做」变「已完成」）|
->
-> 🐛 **同一处修掉的一个流程 bug**：整卷模式答完并自动交卷后，程序**又退回去走单题模式**，
-> 再答一遍 → 被服务端一句「提交失败：考试已经提交」顶回来 → 还写出
-> `exam_answers.md` / `exam_submit_debug.json` 一堆无用文件。用户看到的是
-> 「明明交卷成功了，后面却弹出一大段报错」。根因是 `ExamTaker.start()` 在整卷模式下
-> 会 `return` 结果，而 `run()` 没接这个返回值。现在 `run()` 接住它、非 None 就直接收工
-> （自测见 `selftest_exam_flow.py`）。
->
-> `paperId` / `examCreateUserId` 能从整卷页里解析出来；`openc` 现在也能自动取了（见上）。
-> **但即便如此，考试仍建议优先用浏览器里的油猴脚本**（如「超星网课助手(考试专版)」/ OCS）——
-> 它跑在考试页里，天然拿到 `openc`、`paperId` 和页面状态，不需要逆协议，也不会因为改版失效。
-> 本项目的价值在**刷课 + 章节测验 + 考试提醒**这三件它做得稳的事上；
-> 考试作答这条路径保留着（默认关闭，需要 `--exam-take` 显式开启）。
-
-### 8. 启动脚本：合并模式 + 选课界面显示完成度/分数（2026-09-14 新增）
-
-- **「刷课 + 考试」一并完成**：不用再跑两次。给 `--exam-take` 但**不给** `--exam-only`
-  就是合并模式 —— 刷课全部跑完后接着把选中课程的考试也做掉。
-  不需要新参数，两种模式的区分天然成立。
-  两档的考试场数语义也不同：**考试模式**默认只做 1 场（避免误考下一门），
-  **合并模式**默认全做（既然你主动选了"一并"，就是把选中的课都考完）。
-- **自动交卷独立成项**：主菜单 `[3]` 不自动交卷（每题 `tempSave`，留给你核对），
-  `[4]` 才答完直接提交。默认那条**永远不会替你消耗那次唯一的机会**。
-- **选课界面显示每门课的完成度和分数**，例如 `已完成100% 88.27分`、`进行中63%`。
-  取数走 `enc → openc → 进度页` 三段（见上文 `openc` 那条），解析在
-  `源码/chaoxing-fixed/api/progress.py`，自测见 `selftest_progress.py`。
-  顺带能识别「自定义权重模式」的课 —— 那种课老平台不显示分数，会标注而不是瞎猜。
-- **真·一体化：考试门槛自己等，不需要人再启动一次**（2026-09-15 新增）。
-
-  实测踩到的坑：刷完一门课的全部任务点后，**进度页立刻显示 100%**，
-  但紧接着进考场却被拒 ——
-
-  > 原因: 该考试教师已设置章节任务点未完成90%，不能参加考试
-
-  过一段时间再做「就绪体检」，同一场考试变成 **√ 可以考试**。
-  → **进度页是实时的，考试门槛读的是服务端任务点聚合缓存**，汇总有几分钟到几十分钟延迟。
-
-  所以现在被这类门槛拦下时，程序会**自己重新探测门槛**（拿门槛本身当探测，比等固定时间准），
-  追上了就自动接着考：
-
-  ```ini
-  exam_gate_wait = 1800   ; 最长等待秒数（默认 30 分钟），0 = 不等待（退回旧行为）
-  exam_gate_poll = 120    ; 每隔多少秒重新探测一次（最小 10 秒）
-  ```
-
-  ⚠️ **只等「会自己好」的原因**：「任务点/章节完成度没到」✓ 等；
-  「已交卷 / 已过期 / 要人脸 / 认不出的原因」✗ **一律不等** —— 等多久都没用，
-  白白占掉几十分钟。分类逻辑在 `api/exam_take.py: is_transient_gate_reason()`，
-  自测见 `selftest_exam_gate.py`（8 项）。
-
-  等待期间会持续打日志（`已等 X 秒，120 秒后再探测一次（上限 1800 秒）`），
-  所以不是静默卡住 —— 不想等随时 `Ctrl+C`。
+- 默认地址 `http://127.0.0.1:7865/`，`python ui/server.py --port 7866` 可换端口。
+- `server.py` 只使用 Python 标准库，不直接 import 主程序模块；它读取根目录下落盘的文件，并通过子进程起停主程序，因此与命令行版互不干扰。
+- 托盘与启动器是 Windows 组件（PowerShell / wscript / Edge app 窗口）。
+- 图标生成脚本 `ui/make_icon_v2.py` 需要 Pillow，仅重新生成图标时使用。
 
 ---
 
-## 二、目录结构
+## 仓库结构
 
+```text
+chaoxing-fixed/
+├─ README.md                    本文件
+├─ LICENSE                      GPL-3.0
+├─ config.ini.example           配置模板（脱敏，可提交）
+├─ start_chaoxing.bat           一键启动脚本（需自备打包好的 exe）
+├─ .gitignore
+├─ 源码/
+│  ├─ chaoxing-fixed/           主程序
+│  │  ├─ main.py                命令行入口
+│  │  ├─ app.py                 上游保留入口
+│  │  ├─ api/                   登录、题库链、AI、考试、进度等模块
+│  │  ├─ resource/              字体映射表等资源
+│  │  ├─ selftest_*.py          25 个离线回归脚本
+│  │  ├─ smoketest_live.py      需要真实账号的联网冒烟测试
+│  │  ├─ chaoxing-3.1.4-fixed.spec  PyInstaller 打包配置
+│  │  ├─ requirements.txt / pyproject.toml / Dockerfile / config_template.ini
+│  │  └─ README.md              上游说明
+│  └─ anevol-bridge/            ANEVOL 协议桥接（可选，token 留空读环境变量或本地文件）
+├─ ui/                          网课控制台
+│  ├─ server.py                 本地 HTTP 服务
+│  ├─ static/                   前端页面、样式、脚本、图标
+│  ├─ tray.py / tray_host.ps1 / tray_launch.vbs / menu_wpf.ps1  托盘与菜单
+│  ├─ make_icon_v2.py           图标生成
+│  └─ 启动控制台.vbs            Windows 启动器
+└─ 工具脚本/
+   ├─ ai-failover.mjs           AI 多上游故障转移中继
+   ├─ ai-failover.example.json  中继配置模板
+   ├─ relay-loop.bat            带控制台循环启动中继
+   ├─ relay_hidden.vbs          隐藏窗口循环启动中继
+   ├─ harvest_answer_key.py     从批改页 HTML 导入正确答案库
+   ├─ verify_exe_modules.py     离线检查 PyInstaller exe 内嵌模块
+   └─ publish_to_github.ps1     白名单发布与脱敏闸门
 ```
-.
-├── README.md                    本文件
-├── 说明文档.md                  完整排查/实测记录（含考试可行性报告、踩坑清单）
-├── config.ini.example           配置模板（复制成 config.ini 再填）
-├── start_chaoxing.bat           一键启动（Windows，GBK 编码）
-├── 源码/
-│   ├── chaoxing-fixed/          主程序源码
-│   │   ├── main.py              入口：worker 线程池 + 看门狗
-│   │   ├── api/answer.py        ★ 题库实现（题库链 / ANEVOL / 网课小工具 / AI 兜底）
-│   │   ├── api/exam.py          ★ 考试看板（只读）
-│   │   ├── api/base.py          超星接口封装（视频/文档/答题）
-│   │   ├── resource/            字体映射表（题干乱码修复用）
-│   │   ├── selftest_*.py        离线自测（见下）
-│   │   └── smoketest_live.py    真实网络冒烟（会消耗额度）
-│   └── anevol-bridge/           Plan B：本地桥接程序（用 TikuAdapter 方案时才需要）
-├── ui/                          网课控制台：本地 Web 界面 + 托盘（Python 标准库 + Edge app 窗口）
-│   ├── server.py                本地 HTTP 服务（只读落盘状态 + 起停主程序）
-│   ├── static/                  前端页面、样式、脚本与图标
-│   ├── tray.py / tray_host.ps1  系统托盘
-│   └── 启动控制台.vbs           无窗口启动器
-└── 工具脚本/
-    ├── anevol_quickcheck.py     单发探活：验证 ANEVOL 是否可用
-    ├── probe_anevol.py          鉴权矩阵探针
-    ├── verify_exe_modules.py    离线校验 exe 里到底装了什么（解包内嵌 PYZ）
-    ├── ai-failover.mjs          AI 线路故障转移/重试脚本（密钥放 ai-failover.json，见 example）
-    ├── compare_models.py        模型答题质量对比
-    ├── bench_bailian*.py        百炼线路基准测试
-    └── publish_to_github.ps1    一键发布到 GitHub（白名单拷贝 + 自动脱敏 + 密钥扫描闸门）
-```
+
+实验性的 A/B 对比、基准测试、一次性探针、调试输出和个人批处理载荷不随仓库发布，本地原件仍保留在开发工作区。
 
 ---
 
-## 网课控制台（ui/）
+## 快速开始
 
-`ui/` 把命令行菜单做成了本地网页界面：概览、课程与分数、运行日志、答案库、账号、参数配置、体检。
-它不直接 import 主程序模块，只读取落盘文件并通过子进程起停主程序，所以和命令行版互不干扰。
+### 1. 环境
 
-- 启动：`wscript ui\启动控制台.vbs`（或在桌面快捷方式里指向它）。启动器会探测本地端口，
-  没活就用 WMI 拉起 `ui/server.py`，再用 Edge 的独立配置目录打开一个 app 窗口。
-- 依赖：Python 3.10+、Pillow（仅生成图标时需要）、Windows 自带的 Edge / wscript。
-- 配置与运行数据：程序默认读取 `配置/config.ini`，进度、答案库、日志等运行文件由主程序产生，
-  都在 `.gitignore` 里，**不会也不应该提交**。首次使用请从 `config.ini.example` 复制一份并填写自己的账号与密钥。
-- 托盘图标与窗口菜单由 `tray.py` / `tray_host.ps1` / `menu_wpf.ps1` 提供；图标可用 `ui/make_icon.py` 重新生成。
+- Windows 10/11（主程序与打包流程按 Windows 使用设计；控制台的托盘/启动器为 Windows 组件）
+- Python 3.10 及以上（开发、打包与 `pyproject.toml` 以 3.13 为准）
+- 一个你自己的超星（学习通）账号
 
----
-
-## 三、快速开始
-
-### 1. 准备
-
-- Python 3.10+（开发时用的是 3.13）
-- 一个超星（学习通）账号
-
-```bash
-pip install -r 源码/chaoxing-fixed/requirements.txt
+```powershell
+git clone https://github.com/YuanFen666/chaoxing-fixed.git
+cd chaoxing-fixed
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r 源码\chaoxing-fixed\requirements.txt
 ```
 
 ### 2. 配置
 
-```bash
+```powershell
 copy config.ini.example config.ini
 ```
 
-然后编辑 `config.ini`：
+编辑 `config.ini`，至少填写 `[common]` 的账号；按需配置 `[tiku]` 的题库与 AI。模板里每个选项都有注释，核心结构如下：
 
 ```ini
 [common]
 username = 你的手机号
 password = 你的密码
+course_list =
+speed = 1
+jobs = 10
 
 [tiku]
-; 查询顺序：从左到右问，第一个有答案的胜出（本地缓存永远最先查，不花钱）
-; 【实测后重排 2026-09-12】AI 放到第一位：
-;     ANEVOL 题库     20~42 秒/题   答出 5/8   ¥0.0015/题
-;     直连 DeepSeek   0.5~2 秒/题   答出 8/8   ¥0.00014~0.00028/题
-;   即慢 65 倍、还答不出来、还贵 5~10 倍。考试每题多等 30 秒 = 85 题多 40 分钟。
-;   网课小工具命中率只有 3.5%（另有 473 次「未收录」），已从链路去掉；
-;   想留作第三道防线，在末尾加回 ,TikuIcodef 即可。
 provider = AI,TikuAnevol
-
-; ANEVOL token（可选，不用就把 TikuAnevol 从上面删掉）
 tokens = 你的ANEVOL_token
-
-; AI 兜底（可选，不用就把 AI 从上面删掉）
 endpoint = https://api.deepseek.com/v1
-key = 你的DeepSeek_key
-model = deepseek-chat
+key = 你的模型API_Key
+model = 模型名称
+
+[accounts]
+; 可选：多账号，一行一个「手机号 = 密码」
+
+[notification]
+; 可选：考试提醒推送地址
 ```
 
-> 不填 token/key 也不会报错：未配置的题库会在启动时**明确提示并自动跳过**，其余照常工作。
+- 本地缓存、答案库和运行状态（`cache.json`、`answer_key.json`、`exam_state.json`、`cookies.txt`、日志等）由程序运行时生成，均已被 `.gitignore` 忽略。
+- `config.ini` 含账号密码与密钥，**不要提交**。
 
-### 3. 运行
+### 3. 命令行运行
 
-**方式一：双击 `start_chaoxing.bat`（推荐）**
+在仓库根目录执行（`-c config.ini` 指向刚创建的配置）：
 
-会先弹出交互菜单，**选账号 → 选模式 → 选查询顺序 → 选课程 → 开始跑**：
-
-```
- ================================================================
-   chaoxing 修复版   一键启动
- ================================================================
-   第二步：请选择要做什么
-    [1] 视频 + 章节答题模式（只刷课，不考试）
-        刷课：视频 / 文档 / 阅读 / 章节测验（自动查题作答）
-
-    [2] 考试模式
-        考试看板 / 就绪体检 / 进入考场自动答题
-
-    [3] 视频 + 章节答题 + 考试   一并完成
-        先刷课，全部跑完后接着把选中课程的考试也做掉
-
-    [4] 视频 + 章节答题 + 考试   一并完成 + 自动交卷
-        同上，但答完直接提交，不再等你核对
-
-    [5] 只看视频（跳过文档 / 阅读 / 章节测验）
-        只刷视频任务点，适合先把视频时长刷满再单独处理测验
-
-    [6] 所有账号进度总览（只读）
-        一次性列出所有账号 × 所有课程的完成情况，不动任何任务点
-
-    [0] 退出
- ----------------------------------------------------------------
-   * 用得顺手的话，来给项目点个 Star 吧（不点也完全不影响使用）:
-     github.com/YuanFen666/chaoxing-fixed
- ================================================================
-请输入模式编号后回车: 1
-
- ================================================================
-   查询顺序（先问谁）
- ================================================================
-    [1] AI 优先    -- AI 又便宜又快（关思考后约 0.0001 元/题），
-                       题库只在 AI 搜不到时兜底
-
-    [2] 题库优先   -- 先查题库，题库里没有才花钱问 AI
-
-    [0] 不改       -- 按 config.ini 里 provider 写的顺序来
-
-   说明：只调整先后顺序，不会增删任何题库来源；
-         这里的选择只影响这一次运行，不改 config.ini。
- ================================================================
-请输入编号后回车 [默认 0]: 1
-   已选择：--provider-order ai
-
-   正在读取课程列表（需要登录，约几秒）...
-
-    [1] 中国商贸文化	已完成100% 88.27分
-    [2] 中华文化才艺	已完成100% 93.55分
-    [0] 全部课程（共 2 门）
-
-请输入课程编号（多个用英文逗号分隔，直接回车=全部课程）: 2
-   已选择课程ID：266218735
-
- ----------------------------------------------------------------
-  >>> 视频 + 章节答题 模式启动...
-  查询顺序：AI 优先
- ----------------------------------------------------------------
+```powershell
+python 源码\chaoxing-fixed\main.py -c config.ini --list-courses          # 只列出课程
+python 源码\chaoxing-fixed\main.py -c config.ini -l 课程ID               # 只跑指定课程（可逗号分隔）
+python 源码\chaoxing-fixed\main.py -c config.ini --all-courses           # 全部课程，不提示手输 ID
+python 源码\chaoxing-fixed\main.py -c config.ini --exam-only             # 只看考试看板，不刷课
+python 源码\chaoxing-fixed\main.py -c config.ini --all-accounts-status   # 只读总览所有账号所有课程
+python 源码\chaoxing-fixed\main.py -c config.ini --provider-order ai     # 本次临时 AI 优先
 ```
 
-> 模式横幅**按实际选择显示**：`[1]` 是「视频 + 章节答题」，`[3]`/`[4]` 会多出
-> 「+ 考试（自动作答 / 自动作答并交卷）」，`[5]` 是「只看视频（跳过文档 / 阅读 / 章节测验）」；
-> 选了查询顺序时还会多打一行「查询顺序：AI 优先 / 题库优先」。
-> （早先这几种模式共用一句写死的横幅，很容易看错自己跑的是哪个模式。）
+其他参数（`--exam-take`、`--exam-submit`、`--exam-openc`、`--video-only`、`--account-index` 等）可用 `python 源码\chaoxing-fixed\main.py -h` 查看。`-c` 模式下命令行参数会覆盖配置文件中的对应项。
 
-**新增：AI 优先 / 题库优先，不用再手改 `provider` 了**
+### 4. 打包与一键启动脚本
 
-同一份题库配置，**先问谁**是有讲究的：
+仓库不提供 exe，需要在本机打包：
 
-| | 单价 | 特点 |
-|---|---|---|
-| **AI**（关思考后） | 约 0.0001 元/题 | 便宜、快（约 0.8 秒/题），不会跟着题库里"有这道题但答案是错的"一起错 |
-| **题库**（ANEVOL 等） | 按次计费，**没命中也要付** 0.0015 元/次 | 命中即 100%，但搜不到照样扣钱、还慢（7~13 秒/题） |
-
-所以启动脚本现在**每次运行前问你一次顺序**：
-
-| 选择 | 效果 |
-|---|---|
-| `[1]` AI 优先 | `--provider-order ai`：AI 提到最前，题库只在 AI 搜不到时兜底 |
-| `[2]` 题库优先 | `--provider-order tiku`：先查题库，题库里没有才花钱问 AI |
-| `[0]` 不改 | 按 `config.ini` 里 `provider = ...` 写的顺序（**和以前完全一样**）|
-
-也可以直接写进 `config.ini` 当默认值（键名 `provider_order = ai|tiku|auto`，
-`auto` = 按 `provider` 原序）；命令行 `--provider-order` 优先级更高。
-**三种方式都只调整顺序，不会增删任何来源** —— 写错名字、少写题库、
-自定义题库链这些行为和以前一模一样（离线自测见 `源码/chaoxing-fixed/selftest_provider_order.py`，16 项）。
-
-**关于 [3] / [4] 的差别（重要）**：默认的 [3] **只答题、不交卷** ——
-每题都会 `tempSave` 存下来，但**不会动用那次提交机会**，你随时可以去学习通核对后自己交。
-[4] 才是「答完直接提交」。考试只有一次机会、进考场就开始计时，
-所以**默认那条永远不会替你交**，想省事才主动选 [4]。
-
-**选课界面里的完成度和分数**：每门课后面会带上学习进度页的数据，例如
-`已完成100% 88.27分` / `进行中63%`；显示 `?` 表示那一列没取到（不影响选择）。
-取数链路和两个坑（host 必须跟 302 一致、`enc` 和 `openc` 都要带）见
-`源码/chaoxing-fixed/api/progress.py` 顶部注释。
-
-  已选择课程ID：266218735
-```
-
-> 课程菜单是启动脚本调用 exe 的 `--list-courses` 拉取的（纯文本 `序号|课程名|courseId` 走 stdout，
-> 日志走 stderr，互不干扰），所以不用自己去查课程 ID。
-
-**所有账号进度总览（菜单 `[6]` / 命令行 `--all-accounts-status`）**：一次性遍历
-`config.ini` 里的**全部账号**，每个账号登录后列出它每门课的完成情况，末尾按账号汇总
-（已完成 / 进行中 / 没取到各几门），并把整份文本另存为工作目录下的
-`进度总览_年月日_时分秒.txt`。**全程只读** —— 不刷课、不答题、不提交任何东西，
-跑完会把 `cookies.txt` 还原成运行前的样子；第 1 步选的账号对这项没有影响
-（它自己遍历所有账号）。某个账号登录失败只会打一行说明，不影响其它账号。
-
-**刷完自动复核进度**：每门课在开刷前先读一次课程进度，整章跑完立刻再读一次做对比。
-只要出现这两种情况，控制台上会打一个醒目提示框（并记 `WARNING` 日志）：
-
-- 刷完**仍然是 0%** —— 最常见的原因是服务端没把这次学习记账（任务点被清空，
-  或这次播放被判无效）。判断依据：任务点列表里那些视频**又变回未完成**、
-  `已进行` 也回到 0；
-- 进度**不升反降**（例如 80% -> 30%）。
-
-进度和刷之前一样、又没满 100% 时只打一个「提示」框（只看视频这类模式可能正常）。
-复核本身出任何问题（网络、解析）都只记一条 `DEBUG`，**绝不影响刷课结果**。
-想看全量情况请用菜单 `[6]` 存一份总览，隔天再对比。
-
-**方式二：命令行**
-
-```bash
-cd 源码/chaoxing-fixed
-python main.py -c ../../config.ini                  # 全部课程
-python main.py -c ../../config.ini -l 266218735     # 只跑指定课程（可逗号分隔多个）
-python main.py -c ../../config.ini --list-courses   # 只列出课程（给脚本用）
-python main.py -c ../../config.ini --exam-only      # 只跑考试看板，不刷课
-python main.py -c ../../config.ini --all-courses    # 全部课程，且不弹「手输课程ID」提示
-python main.py -c ../../config.ini --all-accounts-status   # 只读总览所有账号所有课程
-```
-
-> 注：原版走 `-c` 时会把命令行参数**全部忽略**（`-l` 指定的课程根本不生效）；
-> 本仓库已修复为「命令行参数覆盖配置文件」。
-
-### 4. 打包成 exe
-
-```bash
-cd 源码/chaoxing-fixed
+```powershell
+cd 源码\chaoxing-fixed
 pyinstaller --noconfirm --clean chaoxing-3.1.4-fixed.spec
 ```
 
-产物在 `dist/`。spec 里已经包含 `resource/font_map_table.json`（不加会题干乱码）。
+把 `dist\chaoxing-3.1.4-fixed.exe` 复制到仓库根目录（与 `start_chaoxing.bat`、`config.ini` 同级），再双击 `start_chaoxing.bat`。启动脚本会先列账号、选模式（刷课 / 考试 / 一并完成 / 自动交卷 / 只看视频 / 所有账号进度总览），再选查询顺序与课程。spec 已显式打包 `resource/font_map_table.json`。
+
+### 5. 启动网课控制台
+
+控制台默认读取 **`配置/config.ini`**（注意与命令行版的根目录 `config.ini` 路径不同），并调用根目录下的 `chaoxing-3.1.4-fixed.exe`：
+
+```powershell
+mkdir 配置
+copy config.ini 配置\config.ini
+python ui\server.py
+# 浏览器打开 http://127.0.0.1:7865/
+```
+
+也可用启动器 `wscript ui\启动控制台.vbs`：它会探测 7865 端口，没在运行就用 WMI 拉起 `ui\server.py`，再以 Edge 独立应用窗口打开，并启动托盘。启动器假定项目根目录存在 `.build-py313\python.exe`（本地开发环境目录，不入库）；如果你的 Python 环境不同，直接用上面的 `python ui\server.py` 即可。
+
+运行数据位置（均由程序生成，不入库）：`chaoxing.log`、`监视/progress.json`、`监视/exam_results.json`、`监视/qbank.json`、`answer_key.json`、`工具脚本/ai-failover.log`、`工具脚本/relay-mode.txt`、`ui/.run.json`。
+
+### 6. Docker（上游保留）
+
+`源码/chaoxing-fixed/Dockerfile` 基于 `python:3.13-slim`，把 `config_template.ini` 作为 `/config/config.ini` 的默认配置并以 `python3 main.py -c /config/config.ini` 启动。该模板只含 `[common]`、`[tiku]`、`[notification]`，多账号与图形控制台不在 Docker 流程内。
 
 ---
 
-## 四、自测
+## AI 故障转移中继（可选）
 
-全部为**离线自测**（用假响应，不联网、不消耗额度），共 **22 个文件 / 258 项断言**：
+`工具脚本/ai-failover.mjs` 是一个本地运行的 OpenAI 兼容中继，可按配置在多个上游之间切换，适合给主程序或控制台提供备用线路。
 
-```bash
-cd 源码/chaoxing-fixed
-python selftest_accounts.py         # 多账号支持自测（12 项）
-python selftest_ai_answer_style.py  # 选择题答案形态 content/letter（17 项）
-python selftest_ai_fallback.py      # AI 兜底（12 项）
-python selftest_anevol.py           # TikuAnevol 映射链路（8 项）
-python selftest_anevol_errors.py    # TikuAnevol 错误路径 / 熔断（12 项）
-python selftest_answer_key.py       # 正确答案库 answer_key.json（9 项）
-python selftest_cache.py            # CacheDAO 并发写缓存（4 项）
-python selftest_cache_key.py        # 缓存键区分「同标题不同选项」（8 项）
-python selftest_captcha.py          # 滑块验证码兜底（8 项）
-python selftest_chain.py            # TikuChain 顺序回退 / 题号预处理 / BOM（14 项）
-python selftest_exam.py             # 考试看板解析与提醒去重（12 项）
-python selftest_exam_flow.py        # 考试作答流程（3 项）
-python selftest_exam_gate.py        # 考试门槛等待逻辑（8 项）
-python selftest_exam_take.py        # 考试作答模块（18 项）
-python selftest_icodef.py           # TikuIcodef（网课小工具 / GO题）（18 项）
-python selftest_multi_choice.py     # 多选题「逐项判断」（9 项）
-python selftest_overview.py         # 所有账号进度总览（10 项）
-python selftest_progress.py         # 课程进度 / 分数解析（7 项）
-python selftest_progress_recheck.py # 刷完自动复核进度 / 变小报警（23 项）
-python selftest_provider_order.py   # AI 优先 / 题库优先开关（16 项）
-python selftest_special_cards.py    # 特殊任务点 live/read/vote 识别（25 项）
-python selftest_worker.py           # worker 线程自愈（5 项）
-```
+1. 复制 `工具脚本\ai-failover.example.json` 为 `工具脚本\ai-failover.json`，填入自己的上游地址、模型与密钥。
+2. 用 `工具脚本\relay-loop.bat`（可见窗口）或 `工具脚本\relay_hidden.vbs`（隐藏窗口）循环启动；控制台也能启停并查看中继状态。
+3. 把主程序 `config.ini` 的 `endpoint` 指向中继监听的本地地址。
 
-真实网络冒烟（**会消耗 ANEVOL 额度**）：
-
-```bash
-python smoketest_live.py -c ../../config.ini
-```
-
-离线校验某个 exe 里到底装了什么代码（不运行 exe、不联网）：
-
-```bash
-python ../工具脚本/verify_exe_modules.py dist/chaoxing-3.1.4-fixed.exe
-```
+真实的 `ai-failover.json`、`.nvidia-key.txt`、`.ms-token.txt`、`relay-mode.txt` 和 `ai-failover.log` 都已忽略，不会入库。
 
 ---
 
-## 五、⚠️ 安全提醒
+## 离线自测
 
-**`config.ini` 里含你的账号密码和各类 token，绝对不要提交到公开仓库。**
-本仓库的 `.gitignore` 已经忽略了 `config.ini`、`config-bridge.ini`、`cookies.txt`、
-`cache.json`、`*.log`、`备份配置/`，只提供脱敏的 `config.ini.example`。
+25 个 `selftest_*.py` 不依赖真实账号与外网，可在 `源码\chaoxing-fixed` 下单独运行，例如：
 
-如果你 fork 了本仓库，提交前请自查：
-
-```bash
-git status
-git diff --cached
+```powershell
+cd 源码\chaoxing-fixed
+python selftest_chain.py
+python selftest_cache.py
+python selftest_exam_gate.py
 ```
 
+按模块分组：
+
+| 分组 | 脚本 |
+|---|---|
+| 题库链与 AI | `selftest_ai_answer_style.py`、`selftest_ai_course.py`、`selftest_ai_fallback.py`、`selftest_ai_salvage.py`、`selftest_anevol.py`、`selftest_anevol_errors.py`、`selftest_icodef.py`、`selftest_chain.py`、`selftest_provider_order.py`、`selftest_multi_choice.py`、`selftest_special_cards.py` |
+| 缓存与答案库 | `selftest_cache.py`、`selftest_cache_key.py`、`selftest_answer_key.py` |
+| 刷课、账号与进度 | `selftest_accounts.py`、`selftest_overview.py`、`selftest_progress.py`、`selftest_progress_recheck.py`、`selftest_worker.py`、`selftest_uidfix.py`、`selftest_captcha.py` |
+| 考试 | `selftest_exam.py`、`selftest_exam_flow.py`、`selftest_exam_gate.py`、`selftest_exam_take.py` |
+
+`smoketest_live.py` 会真实登录并访问超星，需要自备测试账号，不属于离线自测。
+
 ---
 
-## 六、已知限制
+## 安全与隐私
 
-- **章节级串行**：同一个 worker 要等该章所有任务点（含答题）跑完才会接下一章，
-  所以答题慢会**间接拖住**同 worker 的视频进度。这是原版设计，不是 bug。
-- **覆盖率保护**：`submit=true` + `cover_rate=0.8` 时，覆盖率不足 80% 的章节**只保存不提交**，
-  避免把随机答案交上去。接了 AI 兜底后覆盖率通常能到 100%，也就是**会真的自动交卷**，
-  想稳一点可以把 `submit` 改成 `false`。
-- 网课小工具题库对**专业课**覆盖较差（实测某专业课 0/123 命中），
-  这类课程可以把 `provider` 里的题库都删掉，只留 `AI`，省掉无谓的等待。
+- 仓库内没有任何真实账号、密码、API Key、token 或 Cookie；示例配置只含占位符。
+- `config.ini`、`配置/config.ini`、`config-bridge.ini`、`cookies.txt`、`cache.json`、`answer_key.json`、`exam_state.json`、`anevol_token.txt`、`ai-failover.json`、`.nvidia-key.txt`、`.ms-token.txt`、`relay-mode.txt`、日志、打包产物与个人数据目录全部被 `.gitignore` 忽略。
+- `anevol-bridge` 的内置 token 已留空，改为读取环境变量 `ANEVOL_TOKEN` 或同目录本地文件；`_diag.py` 只含占位符。
+- 发布使用 `工具脚本/publish_to_github.ps1`：显式白名单拷贝到临时 clone，只对临时副本做 token 脱敏，并执行以下闸门后才允许提交：
+  - 禁止文件检查（真实配置、Cookie、密钥文件、日志、构建产物、运行数据）；
+  - 用本地 `配置/config.ini` 提取的真实凭据逐一比对暂存内容；
+  - 密钥/手机号规则扫描与本机路径检查。
+- 脚本默认只暂存、不提交；检查无误后加 `-Push` 才会提交并推送。它不会改动本地工作区里的原始文件。
 
 ---
 
-## 七、致谢与许可
+## 已知限制
 
-- 上游项目：[Samueli924/chaoxing](https://github.com/Samueli924/chaoxing)
-- 题库接口：[网课小工具](https://cx.icodef.com/)、[ANEVOL](https://tiku.anevol.cn/)
-- 本仓库沿用上游的 **GPL-3.0** 许可，详见 [源码/chaoxing-fixed/LICENSE](源码/chaoxing-fixed/LICENSE)
+- 仓库不含 exe 与运行数据，首次使用需自行安装依赖、填写配置；一键启动脚本需先自行打包并把 exe 放到根目录。
+- 控制台启动器与托盘依赖 Windows、PowerShell、wscript 与 Edge，并假定根目录存在 `.build-py313\python.exe`；其他环境请直接运行 `python ui/server.py`。
+- 题库与 AI 的答案正确率取决于第三方服务与模型，可能遇到限流、额度不足、服务故障或题库未收录；请使用自己的账号与额度。
+- 考试辅助会真实进入考场并消耗机会，默认只保存答案、不自动交卷；是否提交、何时提交由使用者自己决定。
+- 第三方平台的接口和页面可能变化，相关功能需要跟随上游或自行适配。
 
-仅供学习与技术研究使用，请勿用于违反学校规定或服务条款的用途。
+---
+
+## 致谢与许可
+
+- 原项目：[Samueli924/chaoxing](https://github.com/Samueli924/chaoxing) v3.1.4
+- 本项目同样遵循 **GNU General Public License v3.0**，完整条款见 [LICENSE](LICENSE)。
+- 使用到的第三方题库、AI 服务与开源依赖归各自作者所有，请遵守其服务条款。

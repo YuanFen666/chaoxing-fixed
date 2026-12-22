@@ -126,6 +126,10 @@ class StudyResult(Enum):
         return self != StudyResult.SUCCESS
 
 class Chaoxing:
+    # 【2026-11-11】readv2 这一代接口对阅读类任务点整体回 illegal params（平台前端同样如此），
+    # 一旦确认，本次运行剩下的阅读点就不必再各发两遍请求（省时间、少刷日志）。
+    _READ_V2_REJECTED = False
+
     def __init__(self, account: Account = None, tiku: Tiku = None, **kwargs):
         self.account = account
         self.cipher = AESCipher()
@@ -210,6 +214,14 @@ class Chaoxing:
             return s.cookies["UID"]
         raise ValueError("Cannot get uid !")
 
+    def session_alive(self) -> bool:
+        """会话还活着吗：只有拿得到 uid 才算（被踢/过期时 _uid 会消失）。"""
+        try:
+            self.get_uid()
+            return True
+        except ValueError:
+            return False
+
     def get_course_list(self):
         _session = SessionManager.get_session()
         _url = "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata"
@@ -272,9 +284,12 @@ class Chaoxing:
             cards_params.update({"num": _possible_num})
             _resp = _session.get("https://mooc1.chaoxing.com/mooc-ans/knowledge/cards", params=cards_params)
             if _resp.status_code != 200:
-                logger.error(f"未知错误: {_resp.status_code} 正在跳过")
-                logger.error(_resp.text)
-                return [], {}
+                # 关键修复：以前这里 return [], {}，上层会把章节当成「没有任务点」直接判成功。
+                # 会话被踢（Cannot get uid）时 10 个章节就是这么被全部误判完成的，
+                # 任务点假性归零后程序带着未刷的课直接去考试，撞 90% 门槛。
+                # 现在一律抛异常走重试，绝不静默把章节算完成。
+                logger.error(f"章节任务点读取失败: HTTP {_resp.status_code} -> {point.get('title')}")
+                raise RuntimeError(f"chapter cards HTTP {_resp.status_code}")
 
             _job_list, _job_info = decode_course_card(_resp.text)
             if _job_info.get("notOpen", False):
@@ -572,12 +587,23 @@ class Chaoxing:
             - re module for regular expression matching
         """
         _session = SessionManager.get_session()
-        _url = f"https://mooc1.chaoxing.com/ananas/job/document?jobid={_job['jobid']}&knowledgeid={re.findall(r'nodeId_(.*?)-', _job['otherinfo'])[0]}&courseid={_course['courseId']}&clazzid={_course['clazzId']}&jtoken={_job['jtoken']}&_dc={get_timestamp()}"
-        _resp = _session.get(_url)
-        if _resp.status_code != 200:
-            return StudyResult.ERROR
-        else:
-            return StudyResult.SUCCESS
+        _knowledgeid = re.findall(r'nodeId_(.*?)-', _job['otherinfo'])[0]
+        # 【2026-10-05 修】和 study_read 同一个毛病：接口路径过期。
+        # 当前前端 `finishJob()` 打的是 /mooc-ans/job/document，程序里还写着
+        # 老的 /ananas/job/document。这里新路径优先、老路径兜底
+        # （依据：本地调查笔记《特殊任务点-接口调查结论》，未随仓库发布）。
+        for _base in ("https://mooc1.chaoxing.com/mooc-ans/job/document",
+                      "https://mooc1.chaoxing.com/ananas/job/document"):
+            _url = ("{}?jobid={}&knowledgeid={}&courseid={}&clazzid={}&jtoken={}&_dc={}".format(
+                _base, _job['jobid'], _knowledgeid, _course['courseId'],
+                _course['clazzId'], _job['jtoken'], get_timestamp()))
+            try:
+                _resp = _session.get(_url)
+            except Exception:  # noqa: BLE001
+                continue
+            if _resp.status_code == 200:
+                return StudyResult.SUCCESS
+        return StudyResult.ERROR
 
     def study_work(self, _course, _job, _job_info) -> StudyResult:
         # FIXME: 这一块可以单独搞一个类出来了，方法里面又套方法，每一次调用都会创建新的方法，十分浪费
@@ -784,7 +810,22 @@ class Chaoxing:
             # 添加搜题延迟 #428 - 默认0s延迟
             query_delay = self.kwargs.get("query_delay", 0)
             time.sleep(query_delay)
-            res = self.tiku.query(q)
+            # 给 AI 答题带上课程语境（题面多一行「课程：xxx」）。
+            # 实测真卷严格计分 92.9% -> 96.4%，详见 api/answer.py 里 AI._query 的说明。
+            # 2026-11-11 再加一行「章节：xxx」：74 道真卷题 A/B 90.5% -> 93.2%（+2.7 点）。
+            # 用副本传，别改动 q 本身 —— 后面拼提交表单要用原始字段。
+            _q_info = q
+            _course_title = str((_course or {}).get("title") or "").strip() if isinstance(_course, dict) else ""
+            _chapter_title = ""
+            if isinstance(_job_info, dict):
+                _chapter_title = str(_job_info.get("_chapter") or "").strip()
+            if _course_title or _chapter_title:
+                _q_info = dict(q)
+                if _course_title:
+                    _q_info["course"] = _course_title
+                if _chapter_title:
+                    _q_info["chapter"] = _chapter_title
+            res = self.tiku.query(_q_info)
             answer = ""
             if not res:
                 # 随机答题
@@ -797,14 +838,36 @@ class Chaoxing:
                     options_list = multi_cut(q["options"])
                     res_list = multi_cut(res)
                     if res_list is not None and options_list is not None:
-                        for _a in clean_res(res_list):
-                            for o in options_list:
-                                if (
-                                        is_subsequence(_a, o)  # 去掉各种符号和前面ABCD的答案应当是选项的子序列
-                                ):
-                                    answer += o[:1]
+                        # 逐行解析，别把「A 纤维素 / B 半纤维素 / D 木质素」当成三个片段去全选项匹配：
+                        # 原来每个片段都遍历全部选项、命中就追加，`纤维素` 会同时命中 `A 纤维素` 和
+                        # `B 半纤维素`（前者是后者的子序列），干净答案 ABD 被填成 ABBCD 这种废值。
+                        picked = set()
+
+                        def _letters(seg):
+                            for _ch in seg.upper():
+                                if _ch in "ABCDEFGH":
+                                    picked.add(_ch)
+
+                        for _line in str(res).replace("；", "\n").split("\n"):
+                            _t = _line.strip()
+                            if not _t:
+                                continue
+                            if re.fullmatch(r"[A-Ha-h]{1,8}", _t):
+                                _letters(_t)
+                                continue
+                            _m = re.match(r"^([A-Ha-h])\s*[.、．:：)）]\s*(.*)$", _t)
+                            if not _m:
+                                _m = re.match(r"^([A-Ha-h])\s+(\S.*)$", _t)
+                            if _m:
+                                picked.add(_m.group(1).upper())
+                                continue
+                            # 纯文本行：退化成「在选项里找最像的一条」
+                            if len(_t) >= 2:
+                                _hits = [o for o in options_list if is_subsequence(_t, o)]
+                                if _hits:
+                                    picked.add(min(_hits, key=lambda o: (abs(len(o) - len(_t)), len(o), o))[:1])
                         # 对答案进行排序, 否则会提交失败
-                        answer = "".join(sorted(answer))
+                        answer = "".join(sorted(picked))
                     # else 如果分割失败那么就直接到下面去随机选
                 elif q["type"] == "single":
                     # 单选也进行切割，主要是防止返回的答案有异常字符
@@ -902,26 +965,86 @@ class Chaoxing:
 
     def study_read(self, _course, _job, _job_info) -> StudyResult:
         """
-        阅读任务学习, 仅完成任务点, 并不增长时长
+        阅读任务学习, 仅完成任务点, 并不增长时长。
+
+        【2026-10-05 修】接口按**当前前端**对齐（依据见
+        `E:\\system\\Desktop\\网课\\特殊任务点-接口调查结论.md`）：
+          * 前端 `finishJob()` 打的是 `/mooc-ans/job/...`，不是老的 `/ananas/job/...`；
+            实测两者返回的校验错误都不同层（老路径 `无效的请求参数`，
+            新路径 `illegal params`），说明新路径才是当前在用的那条。
+          * 前端还会带 `checkMicroTopic=true&microTopicId=<...>`。
+        老路径保留为**兜底**：新路径失败时再试老路径，避免把原来能用的环境改坏。
+
+        注意：调用方传进来的 `_job["jobid"]` 已经修好是 `property._jobid`
+        （形如 `read-244422496`），以前是空串 —— 拿空 jobid 一定被拒。
         """
         _session = SessionManager.get_session()
-        _resp = _session.get(
-            url="https://mooc1.chaoxing.com/ananas/job/readv2",
-            params={
-                "jobid": _job["jobid"],
-                "knowledgeid": _job_info["knowledgeid"],
-                "jtoken": _job["jtoken"],
-                "courseid": _course["courseId"],
-                "clazzid": _course["clazzId"],
-            },
-        )
-        if _resp.status_code != 200:
-            logger.error(f"阅读任务学习失败 -> [{_resp.status_code}]{_resp.text}")
+        # 【2026-11-11】平台已经被拒绝过一次就直接返回，不再每题都发两遍请求。
+        # 依据见下方日志：readv2 这一代接口对「阅读」类任务点整体回 illegal params，
+        # 连平台自己的前端也一样（CDP 实测 `/ananas/modules/read/indexV2.html` 里的
+        # finishJob() 发出的 jtoken 恒为空串，因为 jobToken() 找的是 attachment.jobid，
+        # 而阅读附件的字段名是 _jobid）。这类点靠 Web 端不可能完成。
+        if Chaoxing._READ_V2_REJECTED:
+            logger.warning("阅读任务点被平台整体拒绝过，本次运行跳过: {}", _job.get("jobid"))
             return StudyResult.ERROR
-        else:
-            _resp_json = _resp.json()
-            logger.info(f"阅读任务学习 -> {_resp_json['msg']}")
-            return StudyResult.SUCCESS
+        _params = {
+            "jobid": _job["jobid"],
+            # 阅读任务现在是 readjobv2 体系，入口参数叫 djobid（CDP 抓包实证，
+            # /mooc-ans/readv2job/preview 与 /mooc-ans/coursedata/readjobv2/show 都带它），
+            # 老接口时代没有这个字段，多带一个不影响旧环境。
+            "djobid": _job["jobid"],
+            "knowledgeid": _job_info["knowledgeid"],
+            "jtoken": _job["jtoken"],
+            "courseid": _course["courseId"],
+            "clazzid": _course["clazzId"],
+            "checkMicroTopic": "true",
+            "microTopicId": _job.get("microTopicId", "") or "0",
+            "courseEngineInfo": "false",
+        }
+        # 【2026-11-10】服务端回「无效的请求参数 / illegal params」，而任务卡里其实还带着
+        # `enc` 与 `aid`（见 api/decode.py 的阅读任务解析）。前端 finishJob() 会把它俩一起带上，
+        # 这里非空就补进去：为空时请求与旧版完全一致，不会把原来能用的环境改坏。
+        for _k in ("enc", "aid"):
+            _v = str(_job.get(_k, "") or "")
+            if _v:
+                _params[_k] = _v
+        _urls = (
+            "https://mooc1.chaoxing.com/mooc-ans/job/readv2",   # 当前前端在用
+            "https://mooc1.chaoxing.com/ananas/job/readv2",     # 旧路径兜底
+        )
+        _last = ""
+        for _url in _urls:
+            try:
+                _resp = _session.get(url=_url, params=_params)
+            except Exception as e:  # noqa: BLE001
+                _last = "{}: {}".format(type(e).__name__, e)
+                continue
+            if _resp.status_code != 200:
+                _last = "[{}]{}".format(_resp.status_code, (_resp.text or "")[:120])
+                continue
+            try:
+                _resp_json = _resp.json()
+            except Exception:  # noqa: BLE001
+                _last = (_resp.text or "")[:120]
+                continue
+            if _resp_json.get("status"):
+                logger.info("阅读任务学习 -> {}".format(_resp_json.get("msg", "ok")))
+                return StudyResult.SUCCESS
+            _last = str(_resp_json.get("msg"))
+        # 失败时把实际发的参数打出来（不含 cookie），否则「无效的请求参数」等于没说
+        _brief = {k: v for k, v in _params.items() if k != "jtoken"}
+        if "illegal params" in _last or "无效的请求参数" in _last:
+            # 平台侧整体拒绝：连它自己的前端都拿到同样的回包（jobToken() 找不到 jtoken），
+            # 说明这个阅读点在 Web 端本来就完不成，重试没有意义。
+            Chaoxing._READ_V2_REJECTED = True
+            logger.warning(
+                "阅读任务点被平台拒绝（{}），本次运行不再尝试阅读类任务点。"
+                "这不是参数拼错：平台前端 finishJob() 发出的 jtoken 也是空的。"
+                "实践上这类点不计入「章节任务点」得分（该分项按视频/音频任务点计数），"
+                "要完成只能用手机 App 打开一次。 ｜ 参数 {}", _last, _brief)
+            return StudyResult.ERROR
+        logger.error("阅读任务学习失败 -> {} ｜ 参数 {}".format(_last, _brief))
+        return StudyResult.ERROR
 
     def study_emptypage(self, _course, point):
         _session = SessionManager.get_session()
@@ -939,9 +1062,15 @@ class Chaoxing:
                 "editorPreview": 0,
             },
         )
+        _final_url = str(getattr(_resp, "url", "") or "")
+        _body = _resp.text or ""
         if _resp.status_code != 200:
             logger.error(f"空页面任务失败 -> [{_resp.status_code}]{point['title']}")
             return StudyResult.ERROR
-        else:
-            logger.info(f"空页面任务完成 -> {point['title']}")
-            return StudyResult.SUCCESS
+        # 登录页也是 HTTP 200：会话被踢时这里以前直接写「空页面任务完成」，
+        # 任务点被假性消掉。必须同时确认会话还有 uid、且没被重定向到登录页。
+        if not self.session_alive() or "passport2" in _final_url or "fanyalogin" in _body:
+            logger.error(f"空页面任务失败 -> {point['title']}：会话已失效（被踢到了登录页），不计入完成")
+            return StudyResult.ERROR
+        logger.info(f"空页面任务完成 -> {point['title']}")
+        return StudyResult.SUCCESS

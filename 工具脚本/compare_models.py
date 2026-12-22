@@ -90,7 +90,10 @@ def norm(s):
 
 
 def main():
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 30
+    n = 30
+    for arg in sys.argv[1:]:
+        if arg.isdigit():
+            n = int(arg)
     cfg = load_cfg()
     print("=" * 92)
     print(" 两个模型对比（标尺 = 题库命中过的答案；题目类型：判断题）")
@@ -106,6 +109,13 @@ def main():
     except Exception as e:  # noqa: BLE001
         print("  查询模型列表失败 : {}".format(e))
         models = ["deepseek-flash", "deepseek-v4-pro"]
+
+    # 可选：手动指定只测哪几个模型（endpoint 换成百炼后 /models 会返回 200+ 个）
+    #     python 工具脚本\compare_models.py 40 --models=qwen-flash,qwen3-max
+    for arg in sys.argv[1:]:
+        if arg.startswith("--models="):
+            models = [m.strip() for m in arg.split("=", 1)[1].split(",") if m.strip()]
+            print("  本次只测(手动指定): {}".format(models))
 
     data = json.load(open(CACHE, encoding="utf8"))
     items = [(k, v) for k, v in data.items() if "判断题" in k and v in ("正确", "错误")]

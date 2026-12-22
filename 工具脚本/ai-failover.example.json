@@ -1,0 +1,41 @@
+{
+  "_说明": "复制成 ai-failover.json 再填 key。顺序 = 优先级，第一个能用就用第一个。",
+  "port": 8787,
+  "timeoutMs": 9000,
+  "cooldownSec": 600,
+
+  "upstreams": [
+    {
+      "name": "opencode-go",
+      "_备注": "你现在的主力。deepseek-v4.1-flash，权重与实测 94.9% 那套一致。有 Go 订阅额度就排第一。",
+      "base": "https://opencode.ai/zen/go/v1",
+      "key": "填你的 key",
+      "model": "deepseek-v4.1-flash",
+      "headers": { "x-opencode-session": "auto" }
+    },
+    {
+      "name": "modelscope",
+      "_备注": "备1。同款 deepseek-v4.1-flash，2000 次/天但单模型 500 次/天。个人实名、非商用。",
+      "base": "https://api-inference.modelscope.cn/v1",
+      "key": "ms-xxxxxxxx",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "timeoutMs": 8000
+    },
+    {
+      "name": "zhipu",
+      "_备注": "备2。GLM-4.7-Flash 不限量，但权重不同 —— 准确率必须重跑 100 题 A/B 才能定用不用。",
+      "base": "https://open.bigmodel.cn/api/paas/v4",
+      "key": "xxxxxxxx.xxxxxxxx",
+      "model": "glm-4.7-flash",
+      "timeoutMs": 10000
+    },
+    {
+      "name": "nvidia",
+      "_备注": "备3，只在平时堆量用。不限 token，但高峰常超时 —— 考试当天别让它排在前面。",
+      "base": "https://integrate.api.nvidia.com/v1",
+      "key": "nvapi-xxxxxxxx",
+      "model": "deepseek-ai/deepseek-v4.1-flash",
+      "timeoutMs": 6000
+    }
+  ]
+}

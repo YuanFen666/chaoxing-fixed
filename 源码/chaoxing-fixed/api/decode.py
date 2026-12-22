@@ -236,10 +236,17 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any
             
         # 处理不同类型的任务
         if card.get("job") is None:
-            # 处理阅读类型任务
+            # 【2026-10-05 修】这一支是「没有 job 对象的卡片」：read / live / vote 都属于这种。
+            # 以前这里只试 read，且 `continue` 无条件执行 —— 于是 live/vote 被**静默丢弃**，
+            # 日志里连一行都不会出现（实测 7MB 日志里 /Unknown card type/ 命中 0 次），
+            # 让人误以为课程里没有这两类任务点。现在把非 read 的也识别出来交给上层。
             read_job = _process_read_task(card)
             if read_job:
                 job_list.append(read_job)
+                continue
+            other_job = _process_other_task(card)
+            if other_job:
+                job_list.append(other_job)
             continue
 
         # 一开始就把超星api的屎山处理掉，不要用一个屎山行为掩盖另一个屎山 (指根据otherInfo中是否有courseId决定url拼接方式😂)
@@ -271,20 +278,75 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any
 
 
 def _process_read_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """处理阅读类型任务"""
-    if not (card.get("type") == "read" and not card.get("property", {}).get("read", False)):
+    """
+    处理阅读类型任务。
+
+    【2026-10-05 修掉两个 bug】
+
+    1) 原来建任务的条件是
+           card["type"] == "read" and not card["property"]["read"]
+       但实测超星**新版阅读模块**（`property.module == "insertreadV2"`）的卡片
+       **恒为 `property.read = true`** —— 那个字段是模块标志，**不代表"已读完"**
+       （同一张卡 `isPassed` 缺失、页面显示"您的阅读总时长 0.0 分钟，点击去阅读，
+       可完成阅读任务点"）。结果**阅读任务被整张丢掉**，日志里连
+       "识别到阅读任务" 都不会出现（实测 7MB 日志里命中 0 次）。
+       → 现在不再用 property.read 做过滤；是否已完成由调用方按顶层 `isPassed` 判断。
+
+    2) 真实的任务 id 在 `property._jobid`（形如 `read-244422496`），
+       这类卡片**没有顶层 `jobid`**，所以原来 `card.get("jobid", "")` 取到的是**空串**，
+       拿空 jobid 去调接口必然被拒。→ 现在按 `card.jobid` → `property._jobid` 依次取。
+    """
+    if card.get("type") != "read":
         return None
-        
+    prop = card.get("property") or {}
     return {
-        "title": card.get("property", {}).get("title", ""),
+        "title": prop.get("title", ""),
         "type": "read",
-        "id": card.get("property", {}).get("id", ""),
-        "jobid": card.get("jobid", ""),
+        "id": prop.get("id", ""),
+        "jobid": card.get("jobid") or prop.get("_jobid", "") or "",
         "jtoken": card.get("jtoken", ""),
         "mid": card.get("mid", ""),
         "otherinfo": card.get("otherInfo", ""),
         "enc": card.get("enc", ""),
-        "aid": card.get("aid", "")
+        "aid": card.get("aid", ""),
+        "microTopicId": card.get("microTopicId", "") or "",
+    }
+
+
+def _process_other_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    处理「没有 job 对象、又不是 read」的特殊任务点：`live`（直播）/ `vote`（调查问卷）。
+
+    这两种卡片的结构和 read 一样：没有顶层 `jobid`，真实 id 在 `property._jobid`。
+
+    【为什么只识别、不完成】2026-10-05 的接口调查结论（详见
+    `E:\\system\\Desktop\\网课\\特殊任务点-接口调查结论.md`）：
+      * 直播：接口 `/ananas/job/live` 参数被接受，但回 `{"msg":"任务点不能完成"}` ——
+        卡片 `property.liveStatus == "未开始"`，**没有可播的流**，属于业务层拒绝，
+        写代码也解决不了。
+      * 问卷：完成动作发生在 `/mooc-ans/api/work?...type=vote` 那个问卷页面里、
+        由**提交问卷**触发；前端自带的 `finishJob()` 因为这类卡片没有顶层 jobid
+        （`isJob()` 恒为假）**根本不会被调用**。提交那一步的真实请求尚未抓到，
+        所以**不去猜参数**（本项目的教训：靠猜必错）。
+
+    识别出来的意义：它们会带着类型走到上层、打出明确日志，
+    而不是像以前那样被静默丢弃、让人以为课程里没有这类任务点。
+    """
+    card_type = card.get("type") or ""
+    if card_type not in ("live", "vote"):
+        return None
+    prop = card.get("property") or {}
+    return {
+        "type": card_type,
+        "title": prop.get("title") or prop.get("name") or "",
+        "jobid": card.get("jobid") or prop.get("_jobid", "") or "",
+        "jtoken": card.get("jtoken", ""),
+        "mid": card.get("mid", ""),
+        "otherinfo": card.get("otherInfo", ""),
+        "enc": card.get("enc", ""),
+        "aid": card.get("aid", ""),
+        "liveStatus": prop.get("liveStatus", ""),
+        "microTopicId": card.get("microTopicId", "") or "",
     }
 
 

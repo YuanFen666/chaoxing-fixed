@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>网课控制台</title>
+<link rel="icon" type="image/x-icon" href="icon.ico?v=2">
+<link rel="apple-touch-icon" href="icon-256.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside>
+    <div class="brand">
+      <img class="dot" src="icon-256.png?v=2" alt="网课控制台">
+      <div>
+        <b>网课控制台</b>
+        <span>chaoxing-fixed</span>
+      </div>
+    </div>
+    <nav id="nav">
+      <a href="#dash" data-page="dash" class="on"><span class="ic">▦</span>概览</a>
+      <a href="#courses" data-page="courses"><span class="ic">▤</span>课程与分数</a>
+      <a href="#log" data-page="log"><span class="ic">≡</span>运行日志 <span class="badge" id="nav-log">0</span></a>
+      <a href="#videos" data-page="videos"><span class="ic">▶</span>视频进度</a>
+      <a href="#bank" data-page="bank"><span class="ic">✦</span>答案库</a>
+      <a href="#accounts" data-page="accounts"><span class="ic">☷</span>账号</a>
+      <a href="#config" data-page="config"><span class="ic">⚙</span>参数配置</a>
+      <a href="#diag" data-page="diag"><span class="ic">✚</span>体检</a>
+    </nav>
+    <div class="foot">
+      <div>端口 <b id="f-port">7865</b></div>
+      <div>刷新 <b id="f-tick">—</b></div>
+      <div style="margin-top:6px;opacity:.7">只读文件 + 起停 exe<br>不改上游源码</div>
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <h1 id="h-title">概览</h1>
+      <div class="sp"></div>
+      <span class="chip" id="c-proc"><i></i><span>读取中</span></span>
+      <span class="chip" id="c-relay"><i></i><span>中继</span></span>
+      <span class="chip" id="c-mode"><i></i><span>线路</span></span>
+      <button class="btn ghost" id="btn-quit" title="停掉中继并关闭控制台">退出</button>
+      <button class="btn primary" id="btn-start">开始刷课</button>
+      <button class="btn danger" id="btn-stop" disabled>停止</button>
+    </header>
+
+    <div class="body">
+      <!-- 概览 -->
+      <section class="page on" id="p-dash">
+        <div class="grid g3" id="course-cards"></div>
+
+        <div class="grid g2" style="margin-top:12px">
+          <div class="card">
+            <h3>答题流水 <small id="d-log-sub">本次运行</small></h3>
+            <div class="rows" id="d-answer"></div>
+            <div class="hint" style="margin-top:10px">
+              答案库命中率越高越稳；「随机兜底」和「未匹配」应尽量为 0。
+            </div>
+          </div>
+          <div class="card">
+            <h3>AI 线路 <small id="d-relay-sub">近 30 分钟</small></h3>
+            <div class="rows" id="d-relay"></div>
+            <div class="hint" id="d-relay-hint"></div>
+          </div>
+        </div>
+
+        <div class="grid g2" style="margin-top:12px">
+          <div class="card">
+            <h3>题库 <small>章节题判分状态</small></h3>
+            <div class="rows" id="d-qbank"></div>
+          </div>
+          <div class="card">
+            <h3>最近考试 <small id="d-exam-sub"></small></h3>
+            <div id="d-exams"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 课程 -->
+      <section class="page" id="p-courses">
+        <div class="card">
+          <h3>平台分数 <small id="s-sub">来自 监视/progress.json</small>
+            <span class="sp"></span>
+            <select id="acc" style="width:180px" title="选账号看它自己的分数"></select>
+            <button class="btn sm" id="btn-refresh">刷新分数</button>
+          </h3>
+          <div id="s-table"></div>
+          <div class="hint" style="margin-top:10px">
+            总分 = 视频 30% + 章节测验 30% + 考试 40%。视频分会被平台批量作废，
+            考试分和测验分不会 —— 想稳过 90，考试必须 ≥ 36/40。
+          </div>
+        </div>
+      </section>
+
+      <!-- 视频进度 -->
+      <section class="page" id="p-videos">
+        <div class="card" style="margin-bottom:14px">
+          <h3>视频进度 <small id="vd-sub">读取中…</small>
+            <span class="sp"></span>
+            <span id="vd-pill" class="pill">—</span>
+          </h3>
+          <div class="vd" id="vd-list"></div>
+        </div>
+        <div class="card" style="padding:10px 14px">
+          <small style="color:var(--muted)">数据来自 chaoxing.log：视频按真实时长走秒，倍率见右上角；「在学」是当前正在推进的，条子会自己往前走。</small>
+        </div>
+      </section>
+
+      <!-- 日志 -->
+      <section class="page" id="p-log">
+        <div class="card" style="padding:12px 14px">
+          <h3>运行日志 <small id="lg-sub">chaoxing.log</small>
+            <span class="sp"></span>
+            <label class="chk"><input type="checkbox" id="lg-quiet" checked> 只看要点</label>
+            <input type="text" id="lg-filter" placeholder="过滤关键字，如 答案 / ERROR / 提交" style="width:230px">
+            <button class="btn sm" id="btn-lg-clear">清屏</button>
+          </h3>
+          <div class="log" id="lg-box"></div>
+        </div>
+      </section>
+
+      <!-- 答案库 -->
+      <section class="page" id="p-bank">
+        <div class="card" style="margin-bottom:14px">
+          <h3>自动录库 <small id="bk-sync-state">读取中…</small></h3>
+          <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+            <button class="btn primary" id="btn-bk-sync">判分并入库</button>
+            <label style="display:flex;gap:6px;align-items:center;font-size:12px;color:var(--ink-2);cursor:pointer">
+              <input type="checkbox" id="bk-auto-on" style="width:auto;margin:0"> 自动（不用管，有未判题就后台跑）
+            </label>
+            <span class="hint" id="bk-sync-msg" style="margin:0"></span>
+          </div>
+          <div class="hint" style="margin:0">
+            刷课时<b>永远先查</b> answer_key.json（不花积分、不走网络，源码 <span class="mono">api/answer.py:367</span>）；
+            这里做的是把「答过但还没核验」的题交给 3 个模型投票判分，通过后立刻写回答案库 —— 库越厚，命中越高，越省积分。
+          </div>
+        </div>
+        <div class="grid g2">
+          <div class="card">
+            <h3>查询 <small id="bk-total"></small></h3>
+            <div style="display:flex;gap:8px">
+              <input type="text" id="bk-q" placeholder="题干关键字">
+              <button class="btn" id="btn-bk" style="flex:none;white-space:nowrap">搜索</button>
+            </div>
+            <div id="bk-list" style="margin-top:12px"></div>
+          </div>
+          <div class="card">
+            <h3>新增 / 修正 <small>写入 answer_key.json</small></h3>
+            <label class="field"><span>题干（与平台一致，含标点）</span>
+              <input type="text" id="bk-title" placeholder="例：以下哪部作品是但丁所著"></label>
+            <label class="field"><span>答案（单选写字母，多选用换行分隔，判断写 正确/错误）</span>
+              <input type="text" id="bk-answer" placeholder="C"></label>
+            <button class="btn primary" id="btn-bk-add">存入答案库</button>
+            <div class="hint" style="margin-top:12px">
+              写入前自动备份到 <span class="mono">answer_key.json.bak-ui-时间戳</span>。
+              纯字母答案对章节测验会失效（上游会把首字母当分隔符剥掉），
+              章节题请写「选项文本」。
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 账号 -->
+      <section class="page" id="p-accounts">
+        <div class="card">
+          <h3>账号表 <small>配置/config.ini 的 [accounts] 段，一行一组 手机号 = 密码</small>
+            <span class="sp"></span>
+            <button class="btn sm" id="btn-acc-probe">探测平台昵称</button>
+            <button class="btn sm" id="btn-acc-eye">显示密码</button>
+            <button class="btn sm" id="btn-acc-reload">重新读</button>
+            <button class="btn primary sm" id="btn-acc-save">保存</button>
+          </h3>
+          <div id="acc-list" class="acclist"></div>
+          <div class="hint" style="margin-top:12px">
+            序号就是 exe 的 <span class="mono">--account-index</span>，改顺序会影响它。
+            保存时整段重写，段外注释和格式不动，改前自动备份
+            <span class="mono">config.ini.bak-ui-时间戳</span>。
+          </div>
+        </div>
+        <div class="card" style="margin-top:12px">
+          <h3>新增一组</h3>
+          <div class="grid g3">
+            <label class="field"><span>手机号</span><input type="text" id="acc-new-phone" placeholder="13xxxxxxxxx"></label>
+            <label class="field"><span>密码</span><input type="text" id="acc-new-pwd" placeholder="超星密码"></label>
+            <label class="field"><span>&nbsp;</span><button class="btn" id="btn-acc-add">加到列表末尾</button></label>
+          </div>
+          <div class="hint" style="margin-top:10px">
+            密码是这个文件里的明文，别把 config.ini 发给别人。这里只能改账号表，
+            平台侧的头像/昵称仍在超星后台。
+          </div>
+        </div>
+      </section>
+
+      <!-- 配置 -->
+      <section class="page" id="p-config">
+        <div class="card">
+          <h3>常用参数 <small>写回 配置/config.ini，注释与顺序保留</small>
+            <span class="sp"></span>
+            <button class="btn primary sm" id="btn-cfg-save">保存</button>
+          </h3>
+          <div class="grid g3" id="cfg-form"></div>
+          <div class="hint" style="margin-top:14px">
+            <b>jobs</b> 并发线程：10 容易触发平台事后复核（视频分被清），建议 2~4。<br>
+            <b>endpoint</b> 走本地中继 8787 时填 <span class="mono">http://127.0.0.1:8787/v1</span>，线路在「开始刷课」里选。
+          </div>
+        </div>
+      </section>
+
+      <!-- 体检 -->
+      <section class="page" id="p-diag">
+        <div class="card">
+          <h3>环境体检 <span class="sp"></span>
+            <button class="btn sm" id="btn-diag">重新检查</button></h3>
+          <div id="dg-list"></div>
+        </div>
+        <div class="card" style="margin-top:12px">
+          <h3>中继明细</h3>
+          <div class="kv" id="dg-relay"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<!-- 开始弹窗 -->
+<div class="mask" id="mask">
+  <div class="modal">
+    <h2>开始刷课</h2>
+    <div class="sub">参数一次生效；停止按钮会强杀进程（相当于关窗口）。</div>
+
+    <div style="color:var(--ink-3);font-size:11px;margin-bottom:6px">任务类型</div>
+    <div class="seg" id="seg-mode">
+      <button data-v="study" class="on"><b>刷视频 + 章节测验</b>不动考试</button>
+      <button data-v="study+exam"><b>刷课 + 考试</b>完成后再进考试</button>
+      <button data-v="exam"><b>只做考试</b>已有进度的课</button>
+      <button data-v="video"><b>只刷视频</b>不做测验、不进考试</button>
+    </div>
+
+    <div style="color:var(--ink-3);font-size:11px;margin-bottom:6px">AI 线路</div>
+    <div class="seg" id="seg-src">
+      <button data-v="paid" class="on"><b>付费 minimax-m4</b>300 题 93.3%，便宜 4.6 倍</button>
+      <button data-v="free"><b>免费线路</b>魔搭 flash，慢且会降级</button>
+    </div>
+
+    <div class="grid g2" style="gap:10px;margin-top:4px">
+      <label class="field"><span>并发 jobs（建议 2~4）</span><input type="number" id="m-jobs" value="4" min="1" max="16"></label>
+      <label class="field"><span>勾几个就按顺序一个个跑</span><span class="hint" style="margin:0">多账号排队执行</span></label>
+    </div>
+
+    <div style="display:flex;align-items:center;gap:10px;margin:2px 0 6px">
+      <span style="color:var(--ink-3);font-size:11px">账号（可多选）</span>
+      <span class="sp" style="flex:1"></span>
+      <button class="btn sm" id="btn-m-acc-all">全选</button>
+    </div>
+    <div class="checks" id="m-accs"><div class="empty">读取账号表…</div></div>
+
+    <div style="display:flex;align-items:center;gap:10px;margin:12px 0 6px">
+      <span style="color:var(--ink-3);font-size:11px">课程（不勾=按 config 的课程列表）</span>
+      <span class="sp" style="flex:1"></span>
+      <button class="btn sm" id="btn-m-load">拉取课程</button>
+    </div>
+    <div class="checks" id="m-courses"><div class="empty">点「拉取课程」从平台读列表</div></div>
+
+    <div class="mfoot">
+      <button class="btn" id="m-cancel">取消</button>
+      <button class="btn primary" id="m-go">开始</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

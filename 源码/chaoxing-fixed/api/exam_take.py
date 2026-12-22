@@ -464,11 +464,20 @@ class ExamQuestion:
     def options_text(self) -> str:
         return "\n".join("{}. {}".format(k, v) for k, v in self.options.items())
 
-    def to_qinfo(self) -> dict:
-        """转成本项目题库链认识的题目格式。"""
+    def to_qinfo(self, course: str = "") -> dict:
+        """转成本项目题库链认识的题目格式。
+
+        course：课程名。带上它，AI 答题时题面会多一行「课程：xxx」（见
+        api/answer.py 里 AI._query 的 course_head 注释 —— 实测真卷 84 题
+        严格计分 92.9% -> 96.4%）。不传就保持旧行为。
+        """
         t = {QT_SINGLE: "single", QT_MULTI: "multiple",
              QT_JUDGE: "judgement", QT_BLANK: "completion"}.get(self.type, "single")
-        return {"title": self.title, "options": self.options_text(), "type": t}
+        info = {"title": self.title, "options": self.options_text(), "type": t}
+        _c = str(course or "").strip()
+        if _c:
+            info["course"] = _c
+        return info
 
 
 def _remove_escape(text: str) -> str:
@@ -1126,11 +1135,18 @@ class ExamTaker:
         return form
 
     # ---------------- 7. 用题库链作答 ----------------
+    def course_title(self) -> str:
+        """当前考试的课程名（给 AI 答题用的语境，见 to_qinfo 的说明）。"""
+        try:
+            return str((self.course or {}).get("title") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
     def ask(self, q: ExamQuestion) -> Optional[str]:
         if self.tiku is None:
             return None
         try:
-            return self.tiku.query(q.to_qinfo())
+            return self.tiku.query(q.to_qinfo(self.course_title()))
         except Exception as e:  # noqa: BLE001
             logger.warning("题库查询异常 -> {}: {}".format(type(e).__name__, e))
             return None

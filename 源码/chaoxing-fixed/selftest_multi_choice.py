@@ -95,8 +95,8 @@ def main():
     res.append(report("multi_choice_mode=all 时 _multi_mode() 返回 all",
                       ai._multi_mode() == "all"))
     ai2 = FakeAI([], mode="")
-    res.append(report("multi_choice_mode 留空/写错 -> 默认 per_option",
-                      ai2._multi_mode() == "per_option"))
+    res.append(report("multi_choice_mode 留空/写错 -> 默认 all",
+                      ai2._multi_mode() == "all"))
 
     # 6) 是非解析器的边界
     cases = [

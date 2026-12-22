@@ -56,6 +56,15 @@ def is_transient_error(exc: BaseException) -> bool:
     return isinstance(exc, TRANSIENT_ERRORS)
 
 
+# 会话级失效：拿不到 uid / 被踢到登录页。这类错误重试同一个请求没用，必须先重新登录。
+SESSION_DEAD_MARKS = ("cannot get uid !", "passport2", "fanyalogin", "会话已失效")
+
+
+def is_session_dead(exc: BaseException) -> bool:
+    _txt = str(exc).lower()
+    return any(_m in _txt for _m in SESSION_DEAD_MARKS)
+
+
 def str_to_bool(value):
     if isinstance(value, bool):
         return value
@@ -99,6 +108,10 @@ def parse_args():
         help="遇到关闭任务点时的行为: retry-重试, ask-询问, continue-继续"
     )
     parser.add_argument(
+        "--provider-order", type=str, default=None,
+        choices=["ai", "tiku", "auto"],
+        help="查询顺序：ai=AI 优先（题库只兜底）, tiku=题库优先（AI 只兜底）, auto=按 config.ini 里 provider 写的顺序"),
+    parser.add_argument(
         "--video-only", action="store_true",
         help="只看视频：跳过文档/阅读/章节测验，只刷视频任务点（可配合 --exam-take 用）"),
     parser.add_argument(
@@ -140,6 +153,11 @@ def parse_args():
         "--list-accounts",
         action="store_true",
         help="只打印 config.ini 里的账号列表（序号|打码手机号）到 stdout，不登录",
+    )
+    parser.add_argument(
+        "--all-accounts-status",
+        action="store_true",
+        help="一键总览：遍历 config.ini 里所有账号，列出每个账号每门课的完成情况（只读，不刷课不答题）",
     )
 
     # 在解析之前捕获 -h 的行为
@@ -234,13 +252,72 @@ def choose_account(accounts: list, forced_index=None):
         print("  编号不对，请重新输入（1~{}）".format(len(accounts)))
 
 
+def _sanitize_ini_text(text):
+    """把会让 configparser 整份解析失败的常见手改笔误修掉。
+
+    2026-11-11 实测踩坑：用户在记事本里用中文输入法往 [accounts] 写了
+    `13800138000 ＝ 密码A`（全角等号），configparser 直接抛 ParsingError，
+    整份配置作废 → 账号、题库、AI 开关全部退回默认值，现象就是
+    「启动后选不了账号 / 只剩默认那个 130」。重装程序也修不好，因为坏的是配置。
+
+    这里做两件事：
+      1. 把「2026 ＝ 08:00」这种全角等号换成半角（只换第一个，值里的等号不动）；
+      2. 丢掉既不是段名也不是注释、又没有分隔符的废行（它们同样会触发语法错误）。
+    返回 (修好的文本, 被丢掉的原始行)。
+    """
+    out = []
+    dropped = []
+    for line in text.splitlines():
+        s = line
+        if "\uff1d" in s:  # 全角等号
+            s = s.replace("\uff1d", "=", 1)
+        t = s.strip()
+        if t and not t.startswith(("[", "#", ";")) and "=" not in s and ":" not in s:
+            dropped.append(line)
+            continue
+        out.append(s)
+    return "\n".join(out), dropped
+
+
 def load_config_from_file(config_path):
     """从配置文件加载设置"""
+    # 【2026-11-08】把"到底读了哪份配置"打进日志。
+    # 动机：配置路径是按**当前工作目录**算的（默认 cwd/config.ini，启动脚本用
+    # cd /d %~dp0 把自己所在目录当 cwd）。所以从别的目录启动、或把配置挪了位置，
+    # 程序不会报错，只会读不到然后悄悄用默认值——现象就是"我改了却没生效"，
+    # 而且老日志里看不出它读的是哪份。现在每次启动打一行绝对路径，一眼定位。
+    import os as _os
+    _abs_cfg = _os.path.abspath(config_path)
+    logger.info("配置文件 -> {}".format(_abs_cfg))
+    if not _os.path.exists(_abs_cfg):
+        logger.warning("配置文件不存在: {}（会退回默认值）".format(_abs_cfg))
+
     config = configparser.ConfigParser()
     # 用 utf-8-sig：Windows 记事本另存为 UTF-8 会带 BOM，而带 BOM 的文件用 "utf8" 读
     # 会让 configparser 直接抛 MissingSectionHeaderError（第一段变成 "\ufeff[common]"），
     # 现象就是「程序一启动就崩」。utf-8-sig 带不带 BOM 都能读。
-    config.read(config_path, encoding="utf-8-sig")
+    try:
+        config.read(config_path, encoding="utf-8-sig")
+    except configparser.Error as exc:
+        # 一行写坏（典型：中文输入法的全角等号）会让**整份**配置解析失败，
+        # 届时账号/题库/AI 开关全部退回默认值，而且日志里只有一段 traceback。
+        # 这里退化成"容错解析"，把能救的都救回来，并把丢掉的行走日志。
+        try:
+            with open(config_path, "r", encoding="utf-8-sig", errors="replace") as fp:
+                raw_text = fp.read()
+        except OSError:
+            raw_text = ""
+        clean_text, dropped = _sanitize_ini_text(raw_text)
+        logger.warning("配置文件有格式错误（{}），已按容错方式重新解析: {}".format(
+            type(exc).__name__, _abs_cfg))
+        for bad in dropped[:5]:
+            logger.warning("  丢弃无法解析的行: {!r}".format(bad[:80]))
+        config = configparser.ConfigParser()
+        try:
+            config.read_string(clean_text)
+        except configparser.Error as exc2:
+            logger.error("容错解析仍然失败（{}），本次配置按默认值处理".format(type(exc2).__name__))
+            config = configparser.ConfigParser()
     
     common_config: dict[str, Any] = {}
     tiku_config: dict[str, Any] = {}
@@ -332,6 +409,12 @@ def init_config():
     else:
         common_config, tiku_config, notification_config = build_config_from_args(args)
 
+    # 「AI 优先 / 题库优先」：命令行参数覆盖 config.ini 里的 provider_order。
+    # 这里只负责把开关塞进 tiku_config；真正重排顺序的地方只有一处 ——
+    # TikuChain._init_tiku()。传 auto 表示「按 config.ini 里 provider 写死的顺序」。
+    if getattr(args, "provider_order", None):
+        tiku_config["provider_order"] = args.provider_order
+
     # 把「只影响本次运行」的开关带上（它们不写在配置文件里）。
     # 用下划线前缀，避免和配置文件里的键冲突。
     common_config["_list_courses"] = bool(getattr(args, "list_courses", False))
@@ -345,6 +428,7 @@ def init_config():
     if getattr(args, "account_index", None):
         common_config["_account_index"] = args.account_index
     common_config["_list_accounts"] = bool(getattr(args, "list_accounts", False))
+    common_config["_all_accounts_status"] = bool(getattr(args, "all_accounts_status", False))
     return common_config, tiku_config, notification_config
 
 
@@ -539,6 +623,25 @@ def process_job(chaoxing: Chaoxing, course:dict, job:dict, job_info:dict, speed:
     elif job["type"] == "read":
         logger.trace(f"识别到阅读任务, 任务章节: {course['title']}")
         return chaoxing.study_read(course, job, job_info)
+    # 直播任务：接口已定位（/ananas/job/live），但超星对未开播的直播直接回
+    # 「任务点不能完成」，属于业务层拒绝，不是代码能解决的。
+    # 返回 SUCCESS 表示"按要求不做"，免得日志里刷异常、也免得反复重试。
+    elif job["type"] == "live":
+        logger.warning(
+            "识别到直播任务「{}」（章节：{}）—— 直播状态为「{}」时超星会回"
+            "「任务点不能完成」，本程序不处理直播，已跳过。详见"
+            "「特殊任务点-接口调查结论.md」".format(
+                job.get("title", ""), course.get("title", ""), job.get("liveStatus") or "未知"))
+        return StudyResult.SUCCESS
+    # 调查问卷任务：完成动作在问卷提交页里（/mooc-ans/api/work?...type=vote），
+    # 提交那一步的真实请求尚未抓到，所以这里不猜参数，只明确跳过。
+    elif job["type"] == "vote":
+        logger.warning(
+            "识别到调查问卷任务「{}」（章节：{}）—— 自动填写尚未实现"
+            "（需要「提交问卷」那一步的真实请求），已跳过。详见"
+            "「特殊任务点-接口调查结论.md」".format(
+                job.get("title", ""), course.get("title", "")))
+        return StudyResult.SUCCESS
 
     logger.error("Unknown job type: %s", job["type"])
     return StudyResult.ERROR
@@ -629,7 +732,21 @@ class JobProcessor:
             except (KeyboardInterrupt, SystemExit):
                 raise
             except BaseException as e:  # noqa: BLE001
-                if is_transient_error(e):
+                if is_session_dead(e):
+                    # 会话被平台作废（同账号别处登录等）。以前这里只是把章节丢回重试队列，
+                    # 但重试窗口内会话一直死着，章节最后被当成空页面「完成」。
+                    # 现在先重新登录一次再重试，重试才有意义。
+                    logger.warning("会话已失效({}: {}) -> {}，正在重新登录后重试",
+                                   type(e).__name__, e, task.point.get("title"))
+                    try:
+                        _r = self.chaoxing.login(login_with_cookies=True) or {}
+                        if not _r.get("status"):
+                            logger.error("重新登录失败：{}", _r.get("msg"))
+                        else:
+                            logger.info("重新登录成功，章节 {} 转重试", task.point.get("title"))
+                    except BaseException as _le:  # noqa: BLE001
+                        logger.error("重新登录异常：{}: {}", type(_le).__name__, _le)
+                elif is_transient_error(e):
                     logger.warning(
                         "网络异常({}) -> 章节: {} , 已转重试 ({}/{} attempts)",
                         type(e).__name__, task.point.get("title"), task.tries + 1, self.max_tries,
@@ -714,6 +831,10 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
     # 获取当前章节的所有任务点
     job_info = None
     jobs, job_info = chaoxing.get_job_list(course, point)
+    # 把章节名挂到 job_info 上，供 AI 答题拼「章节：xxx」这一行（实测 +2.7 点，见 api/answer.py）。
+    # 以下划线开头是为了不和接口字段撞名；job_info 只在 study_* 里按明确键取值，多一个键无副作用。
+    if isinstance(job_info, dict):
+        job_info["_chapter"] = str(point.get("title") or "")
 
     # 发现未开放章节, 根据配置处理
     if job_info.get("notOpen", False):
@@ -737,9 +858,112 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
 
 
 
+def _read_course_progress(course: dict) -> dict:
+    """只读地取一次课程进度，失败返回 {}。
+
+    复核只是"事后提醒"，任何异常都不该影响刷课本身，所以这里全部兜住，
+    并且绝不抛异常出去。
+    """
+    try:
+        from api.base import SessionManager
+        from api.progress import get_course_progress
+        return get_course_progress(SessionManager.get_session(), course) or {}
+    except BaseException as e:  # noqa: BLE001
+        logger.debug(f"进度复核：读取课程进度失败: {e}")
+        return {}
+
+
+def _progress_recheck(before: dict, after: dict):
+    """刷完复核 → (级别, 文案)。级别: skip / ok / note / warn。
+
+    只看 percent：
+      · 取不到（error 或 percent 为 None）  -> skip，不吓人；
+      · 刷完还是 0%                        -> warn，最常见的"记录没记上/被清空"；
+      · 比刷之前还低                        -> warn，不升反降；
+      · 和刷之前一样且没满                  -> note，进度一动没动，值得看一眼；
+      · 其余                                -> ok。
+    """
+    if not isinstance(after, dict) or after.get("error") or after.get("percent") is None:
+        return "skip", ""
+    try:
+        _after = int(after["percent"])
+    except (TypeError, ValueError):
+        return "skip", ""
+
+    if _after == 0:
+        return "warn", "刷完后进度仍然是 0%"
+
+    if isinstance(before, dict) and not before.get("error") and before.get("percent") is not None:
+        try:
+            _before = int(before["percent"])
+        except (TypeError, ValueError):
+            return "ok", f"进度 {_after}%"
+        if _after < _before:
+            return "warn", f"进度不升反降：{_before}% -> {_after}%"
+        if _after == _before and _before < 100:
+            return "note", f"进度没有变化（{_before}% -> {_after}%）"
+        return "ok", f"进度 {_before}% -> {_after}%"
+
+    return "ok", f"进度 {_after}%"
+
+
+def _print_recheck_box(lines) -> None:
+    """在控制台打一个醒目的复核结果框（走 stdout，日志在 stderr）。"""
+    _line = "=" * 66
+    print("")
+    print(_line)
+    for _l in lines:
+        print(" " + str(_l))
+    print(_line)
+    print("", flush=True)
+
+
+def _report_progress_recheck(course: dict, before: dict) -> str:
+    """刷完立刻复核一次这门课的进度，异常就醒目报警。返回级别（供自测断言）。"""
+    after = _read_course_progress(course)
+    level, msg = _progress_recheck(before, after)
+    title = str(course.get("title", ""))
+    cid = str(course.get("courseId", ""))
+
+    if level == "skip":
+        logger.debug(f"进度复核：这次没取到进度，跳过（{title}）")
+        return level
+
+    _pct = after.get("percent")
+    _score = after.get("score")
+    _tail = f"，现在 {_pct}% {_score} 分" if _pct is not None else ""
+
+    if level == "warn":
+        logger.warning(f"进度复核异常: {title}({cid}) {msg}{_tail}")
+        _print_recheck_box([
+            f"！进度复核异常：{msg}",
+            f"  课程：{title}（{cid}）",
+            f"  当前进度：{_pct}%  分数：{_score}",
+            "  说明：服务端可能没有把这次学习记账（任务点被清空，或这次播放被判无效）。",
+            "  建议：① 打开学习通网页端 / App 再看一眼这门课的进度；",
+            "        ② 用菜单 [6] 存一份总览，隔天再跑一次做对比；",
+            "        ③ 如果反复这样，把本次运行目录下的 chaoxing.log 发出来。",
+        ])
+    elif level == "note":
+        logger.warning(f"进度复核提示: {title}({cid}) {msg}{_tail}")
+        _print_recheck_box([
+            f"· 进度复核提示：{msg}",
+            f"  课程：{title}（{cid}）  当前进度：{_pct}%  分数：{_score}",
+            "  如果这门课的分数本来就靠章节测验，进度不动是正常的；",
+            "  否则建议隔天用菜单 [6] 再对一次。",
+        ])
+    else:
+        logger.info(f"进度复核正常: {title}({cid}) {msg}{_tail}")
+    return level
+
+
 def process_course(chaoxing: Chaoxing, course:dict[str, Any], config: dict):
     """处理单个课程"""
     logger.info(f"开始学习课程: {course['title']}")
+
+    # 刷之前先记一次进度，刷完再取一次做对比（2026-10-13 的教训：
+    # 有一门课刷完当天服务器逐个回了"已完成"，第二天记录却全变成 0%）
+    progress_before = _read_course_progress(course)
     
     # 获取当前课程的所有章节
     point_list = chaoxing.get_course_point(
@@ -762,6 +986,13 @@ def process_course(chaoxing: Chaoxing, course:dict[str, Any], config: dict):
 
 
     tqdm.format_sizeof = _old_format_sizeof
+
+    # 刷完立刻复核这门课的进度：被清空 / 不升反降就醒目报警
+    # 复核（读进度、打提示框）出任何问题都不该影响刷课本身的结论，全部吞掉
+    try:
+        _report_progress_recheck(course, progress_before)
+    except BaseException as _e:  # noqa: BLE001
+        logger.debug(f"进度复核失败（忽略，不影响刷课）: {_e}")
 
     """
     while __point_index < len(point_list["points"]):
@@ -824,6 +1055,145 @@ def format_time(num, suffix='', divisor=''):
     return f"{mins:02d}:{sec:02d}"
 
 
+def _display_width(text) -> int:
+    """按控制台显示宽度算长度（中日韩/全角算 2 格，其余算 1 格），只用于对齐。"""
+    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in str(text))
+
+
+def show_all_accounts_status(common_config, tiku_config) -> int:
+    """
+    一键总览：遍历 config.ini 里**所有**账号，逐个登录并列出每门课的完成情况。
+
+    · 只读：不刷课、不答题、不交卷，不修改任何任务点状态。
+    · 不走 init_chaoxing()：那个函数会连带初始化题库（联网、慢，这里用不上），
+      总览只需要「登录 → 读课程列表 → 读进度」三件事。
+    · 登录会刷新 cookies.txt（那份文件决定"下次用 cookies 登录时是谁"），
+      这里开始前备份、结束时还原，跑完和跑之前一模一样。
+    · 结果同时打印到屏幕，并另存一份 UTF-8 文本（和 cookies.txt 同目录）。
+    任何单个账号失败都只让那一行变成失败说明，绝不中断整个总览。
+    """
+    import os as _os
+
+    from api.base import SessionManager
+    from api.progress import get_course_progress, format_progress
+    from api.config import GlobalConst as _gc
+
+    accounts = list(common_config.get("accounts") or [])
+    if not accounts and common_config.get("username"):
+        accounts = [(common_config["username"], common_config.get("password", ""))]
+
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
+    _buf = []
+
+    def _out(line=""):
+        _buf.append(str(line))
+        print(line, flush=True)
+
+    if not accounts:
+        _out("config.ini 里没有读到任何账号：既没有 [accounts] 段，也没有 [common] 的 username/password。")
+        return 1
+
+    _out("=" * 78)
+    _out("全账号课程完成情况总览（只读：不刷课 / 不答题 / 不交卷）")
+    _out("共 {} 个账号".format(len(accounts)))
+    _out("=" * 78)
+
+    _cookies_path = _gc.COOKIES_PATH
+    _backup = None
+    if _os.path.exists(_cookies_path):
+        try:
+            with open(_cookies_path, "r", encoding="utf-8", errors="replace") as _f:
+                _backup = _f.read()
+        except Exception:  # noqa: BLE001
+            _backup = None
+
+    _summary = []
+    try:
+        for _i, (_u, _p) in enumerate(accounts, 1):
+            _masked = mask_account(_u)
+            _out("")
+            _out("-" * 78)
+            _out("账号 [{}/{}] {}".format(_i, len(accounts), _masked))
+            _out("-" * 78)
+
+            try:
+                _cx = Chaoxing(account=Account(_u, _p), tiku=None, query_delay=0)
+                _state = _cx.login(login_with_cookies=False)
+                if not _state.get("status"):
+                    _out("  登录失败：{}".format(_state.get("msg")))
+                    _summary.append((_masked, "登录失败"))
+                    continue
+                _courses = _cx.get_course_list() or []
+            except Exception as _e:  # noqa: BLE001
+                _out("  读取失败：{}: {}".format(type(_e).__name__, _e))
+                _summary.append((_masked, "{}: {}".format(type(_e).__name__, _e)))
+                continue
+
+            if not _courses:
+                _out("  这个账号下没有读到课程。")
+                _summary.append((_masked, "0 门课"))
+                continue
+
+            _done = _doing = _other = 0
+            for _j, _c in enumerate(_courses, 1):
+                _title = str(_c.get("title", "")).replace("|", "/")
+                _title = _title.replace("\r", " ").replace("\n", " ").strip()
+                try:
+                    _st = format_progress(get_course_progress(SessionManager.get_session(), _c))
+                except Exception as _e:  # noqa: BLE001
+                    logger.debug("取进度失败 {} -> {}".format(_title, _e))
+                    _st = "?"
+                _st = str(_st).replace("|", "/").replace("\r", " ").replace("\n", " ")
+
+                if _st.startswith("已完成"):
+                    _done += 1
+                elif _st.startswith("进行中"):
+                    _doing += 1
+                else:
+                    _other += 1
+
+                _pad = max(1, 36 - _display_width(_title))
+                _out("  [{}] {}{}  {}".format(_j, _title, " " * _pad, _st))
+
+            _tail = "共 {} 门课：已完成 {}，进行中 {}".format(len(_courses), _done, _doing)
+            if _other:
+                _tail += "，未取到 {}".format(_other)
+            _out("  " + "-" * 74)
+            _out("  " + _tail)
+            _summary.append((_masked, "已完成 {} / {} 门".format(_done, len(_courses))))
+
+        _out("")
+        _out("=" * 78)
+        _out("汇总（按账号）")
+        _out("=" * 78)
+        for _masked, _text in _summary:
+            _out("  {:<18}{}".format(_masked, _text))
+        _out("=" * 78)
+    finally:
+        # 还原 cookies.txt：让这次总览不留痕迹。
+        if _backup is not None:
+            try:
+                with open(_cookies_path, "w", encoding="utf-8") as _f:
+                    _f.write(_backup)
+            except Exception as _e:  # noqa: BLE001
+                logger.debug("还原 cookies 失败: {}".format(_e))
+
+    try:
+        _path = "进度总览_{}.txt".format(time.strftime("%Y%m%d_%H%M%S"))
+        with open(_path, "w", encoding="utf-8") as _f:
+            _f.write("\n".join(_buf) + "\n")
+        _out("")
+        _out("已另存一份文本：{}".format(_os.path.abspath(_path)))
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("保存总览文本失败: {}".format(_e))
+
+    return 0
+
+
 def main():
     """主程序入口"""
     try:
@@ -843,6 +1213,12 @@ def main():
             for _i, (_u, _p) in enumerate(_accs, 1):
                 print("{}|{}".format(_i, mask_account(_u)))
             return
+
+        # --all-accounts-status：一键总览「所有账号 × 所有课程」的完成情况（只读）。
+        # 必须放在下面那次登录之前：这个模式自己会逐个账号登录，
+        # 不需要、也不应该先以某一个账号登录一遍。
+        if common_config.get("_all_accounts_status"):
+            return show_all_accounts_status(common_config, tiku_config)
 
         # 强制播放按照配置文件调节
         common_config["speed"] = min(2.0, max(1.0, common_config.get("speed", 1.0)))

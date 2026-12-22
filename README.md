@@ -19,6 +19,11 @@
 
 > 详细排查与实测记录见 **[说明文档.md](说明文档.md)**。
 
+> **2026-12 更新**：新增本地图形界面 `ui/`（网课控制台，详见下文「网课控制台」）；
+> AI 答题链、多选/特殊题型、进度复核、uid 修复与日志轮转等改动已并入主程序，
+> 离线自测扩充到 `selftest_*.py`；`工具脚本/` 新增模型对比、故障转移代理与诊断脚本。
+> 所有账号密码、API Key、token 均不随仓库发布，请使用自己的配置。
+
 ---
 
 ## 一、相比原版做了什么
@@ -241,14 +246,34 @@ provider = AI,TikuAnevol
 │   │   ├── selftest_*.py        离线自测（见下）
 │   │   └── smoketest_live.py    真实网络冒烟（会消耗额度）
 │   └── anevol-bridge/           Plan B：本地桥接程序（用 TikuAdapter 方案时才需要）
+├── ui/                          网课控制台：本地 Web 界面 + 托盘（Python 标准库 + Edge app 窗口）
+│   ├── server.py                本地 HTTP 服务（只读落盘状态 + 起停主程序）
+│   ├── static/                  前端页面、样式、脚本与图标
+│   ├── tray.py / tray_host.ps1  系统托盘
+│   └── 启动控制台.vbs           无窗口启动器
 └── 工具脚本/
     ├── anevol_quickcheck.py     单发探活：验证 ANEVOL 是否可用
     ├── probe_anevol.py          鉴权矩阵探针
-    ├── analyze_concurrency.py   日志分析：统计视频并发分布
-    ├── analyze_startup.py       日志分析：对比开局节奏
     ├── verify_exe_modules.py    离线校验 exe 里到底装了什么（解包内嵌 PYZ）
-    └── publish_to_github.ps1    一键发布到 GitHub（自动脱敏 + 密钥扫描闸门）
+    ├── ai-failover.mjs          AI 线路故障转移/重试脚本（密钥放 ai-failover.json，见 example）
+    ├── compare_models.py        模型答题质量对比
+    ├── bench_bailian*.py        百炼线路基准测试
+    └── publish_to_github.ps1    一键发布到 GitHub（白名单拷贝 + 自动脱敏 + 密钥扫描闸门）
 ```
+
+---
+
+## 网课控制台（ui/）
+
+`ui/` 把命令行菜单做成了本地网页界面：概览、课程与分数、运行日志、答案库、账号、参数配置、体检。
+它不直接 import 主程序模块，只读取落盘文件并通过子进程起停主程序，所以和命令行版互不干扰。
+
+- 启动：`wscript ui\启动控制台.vbs`（或在桌面快捷方式里指向它）。启动器会探测本地端口，
+  没活就用 WMI 拉起 `ui/server.py`，再用 Edge 的独立配置目录打开一个 app 窗口。
+- 依赖：Python 3.10+、Pillow（仅生成图标时需要）、Windows 自带的 Edge / wscript。
+- 配置与运行数据：程序默认读取 `配置/config.ini`，进度、答案库、日志等运行文件由主程序产生，
+  都在 `.gitignore` 里，**不会也不应该提交**。首次使用请从 `config.ini.example` 复制一份并填写自己的账号与密钥。
+- 托盘图标与窗口菜单由 `tray.py` / `tray_host.ps1` / `menu_wpf.ps1` 提供；图标可用 `ui/make_icon.py` 重新生成。
 
 ---
 
@@ -301,7 +326,7 @@ model = deepseek-chat
 
 **方式一：双击 `start_chaoxing.bat`（推荐）**
 
-会先弹出交互菜单，**选账号 → 选模式 → 选课程 → 开始跑**：
+会先弹出交互菜单，**选账号 → 选模式 → 选查询顺序 → 选课程 → 开始跑**：
 
 ```
  ================================================================
@@ -320,12 +345,34 @@ model = deepseek-chat
     [4] 视频 + 章节答题 + 考试   一并完成 + 自动交卷
         同上，但答完直接提交，不再等你核对
 
+    [5] 只看视频（跳过文档 / 阅读 / 章节测验）
+        只刷视频任务点，适合先把视频时长刷满再单独处理测验
+
+    [6] 所有账号进度总览（只读）
+        一次性列出所有账号 × 所有课程的完成情况，不动任何任务点
+
     [0] 退出
  ----------------------------------------------------------------
    * 用得顺手的话，来给项目点个 Star 吧（不点也完全不影响使用）:
      github.com/YuanFen666/chaoxing-fixed
  ================================================================
 请输入模式编号后回车: 1
+
+ ================================================================
+   查询顺序（先问谁）
+ ================================================================
+    [1] AI 优先    -- AI 又便宜又快（关思考后约 0.0001 元/题），
+                       题库只在 AI 搜不到时兜底
+
+    [2] 题库优先   -- 先查题库，题库里没有才花钱问 AI
+
+    [0] 不改       -- 按 config.ini 里 provider 写的顺序来
+
+   说明：只调整先后顺序，不会增删任何题库来源；
+         这里的选择只影响这一次运行，不改 config.ini。
+ ================================================================
+请输入编号后回车 [默认 0]: 1
+   已选择：--provider-order ai
 
    正在读取课程列表（需要登录，约几秒）...
 
@@ -334,7 +381,40 @@ model = deepseek-chat
     [0] 全部课程（共 2 门）
 
 请输入课程编号（多个用英文逗号分隔，直接回车=全部课程）: 2
+   已选择课程ID：266218735
+
+ ----------------------------------------------------------------
+  >>> 视频 + 章节答题 模式启动...
+  查询顺序：AI 优先
+ ----------------------------------------------------------------
 ```
+
+> 模式横幅**按实际选择显示**：`[1]` 是「视频 + 章节答题」，`[3]`/`[4]` 会多出
+> 「+ 考试（自动作答 / 自动作答并交卷）」，`[5]` 是「只看视频（跳过文档 / 阅读 / 章节测验）」；
+> 选了查询顺序时还会多打一行「查询顺序：AI 优先 / 题库优先」。
+> （早先这几种模式共用一句写死的横幅，很容易看错自己跑的是哪个模式。）
+
+**新增：AI 优先 / 题库优先，不用再手改 `provider` 了**
+
+同一份题库配置，**先问谁**是有讲究的：
+
+| | 单价 | 特点 |
+|---|---|---|
+| **AI**（关思考后） | 约 0.0001 元/题 | 便宜、快（约 0.8 秒/题），不会跟着题库里"有这道题但答案是错的"一起错 |
+| **题库**（ANEVOL 等） | 按次计费，**没命中也要付** 0.0015 元/次 | 命中即 100%，但搜不到照样扣钱、还慢（7~13 秒/题） |
+
+所以启动脚本现在**每次运行前问你一次顺序**：
+
+| 选择 | 效果 |
+|---|---|
+| `[1]` AI 优先 | `--provider-order ai`：AI 提到最前，题库只在 AI 搜不到时兜底 |
+| `[2]` 题库优先 | `--provider-order tiku`：先查题库，题库里没有才花钱问 AI |
+| `[0]` 不改 | 按 `config.ini` 里 `provider = ...` 写的顺序（**和以前完全一样**）|
+
+也可以直接写进 `config.ini` 当默认值（键名 `provider_order = ai|tiku|auto`，
+`auto` = 按 `provider` 原序）；命令行 `--provider-order` 优先级更高。
+**三种方式都只调整顺序，不会增删任何来源** —— 写错名字、少写题库、
+自定义题库链这些行为和以前一模一样（离线自测见 `源码/chaoxing-fixed/selftest_provider_order.py`，16 项）。
 
 **关于 [3] / [4] 的差别（重要）**：默认的 [3] **只答题、不交卷** ——
 每题都会 `tempSave` 存下来，但**不会动用那次提交机会**，你随时可以去学习通核对后自己交。
@@ -352,6 +432,25 @@ model = deepseek-chat
 > 课程菜单是启动脚本调用 exe 的 `--list-courses` 拉取的（纯文本 `序号|课程名|courseId` 走 stdout，
 > 日志走 stderr，互不干扰），所以不用自己去查课程 ID。
 
+**所有账号进度总览（菜单 `[6]` / 命令行 `--all-accounts-status`）**：一次性遍历
+`config.ini` 里的**全部账号**，每个账号登录后列出它每门课的完成情况，末尾按账号汇总
+（已完成 / 进行中 / 没取到各几门），并把整份文本另存为工作目录下的
+`进度总览_年月日_时分秒.txt`。**全程只读** —— 不刷课、不答题、不提交任何东西，
+跑完会把 `cookies.txt` 还原成运行前的样子；第 1 步选的账号对这项没有影响
+（它自己遍历所有账号）。某个账号登录失败只会打一行说明，不影响其它账号。
+
+**刷完自动复核进度**：每门课在开刷前先读一次课程进度，整章跑完立刻再读一次做对比。
+只要出现这两种情况，控制台上会打一个醒目提示框（并记 `WARNING` 日志）：
+
+- 刷完**仍然是 0%** —— 最常见的原因是服务端没把这次学习记账（任务点被清空，
+  或这次播放被判无效）。判断依据：任务点列表里那些视频**又变回未完成**、
+  `已进行` 也回到 0；
+- 进度**不升反降**（例如 80% -> 30%）。
+
+进度和刷之前一样、又没满 100% 时只打一个「提示」框（只看视频这类模式可能正常）。
+复核本身出任何问题（网络、解析）都只记一条 `DEBUG`，**绝不影响刷课结果**。
+想看全量情况请用菜单 `[6]` 存一份总览，隔天再对比。
+
 **方式二：命令行**
 
 ```bash
@@ -361,6 +460,7 @@ python main.py -c ../../config.ini -l 266218735     # 只跑指定课程（可�
 python main.py -c ../../config.ini --list-courses   # 只列出课程（给脚本用）
 python main.py -c ../../config.ini --exam-only      # 只跑考试看板，不刷课
 python main.py -c ../../config.ini --all-courses    # 全部课程，且不弹「手输课程ID」提示
+python main.py -c ../../config.ini --all-accounts-status   # 只读总览所有账号所有课程
 ```
 
 > 注：原版走 `-c` 时会把命令行参数**全部忽略**（`-l` 指定的课程根本不生效）；
@@ -379,18 +479,32 @@ pyinstaller --noconfirm --clean chaoxing-3.1.4-fixed.spec
 
 ## 四、自测
 
-全部为**离线自测**（用假响应，不联网、不消耗额度），共 **75 项断言**：
+全部为**离线自测**（用假响应，不联网、不消耗额度），共 **22 个文件 / 258 项断言**：
 
 ```bash
 cd 源码/chaoxing-fixed
-python selftest_anevol.py          # ANEVOL 答案映射链路（8 项）
-python selftest_anevol_errors.py   # ANEVOL 错误路径 / 熔断（12 项）
-python selftest_worker.py          # worker 线程自愈（5 项）
-python selftest_icodef.py          # 网课小工具题库 + 并发串行化（18 项）
-python selftest_chain.py           # 题库链回退 + 题号预处理 + 日志级别 + BOM（14 项）
-python selftest_ai_fallback.py     # AI 兜底（12 项）
-python selftest_cache.py           # 答案缓存并发写入竞态（4 项）
-python selftest_exam.py            # 考试看板解析与提醒去重（7 项）
+python selftest_accounts.py         # 多账号支持自测（12 项）
+python selftest_ai_answer_style.py  # 选择题答案形态 content/letter（17 项）
+python selftest_ai_fallback.py      # AI 兜底（12 项）
+python selftest_anevol.py           # TikuAnevol 映射链路（8 项）
+python selftest_anevol_errors.py    # TikuAnevol 错误路径 / 熔断（12 项）
+python selftest_answer_key.py       # 正确答案库 answer_key.json（9 项）
+python selftest_cache.py            # CacheDAO 并发写缓存（4 项）
+python selftest_cache_key.py        # 缓存键区分「同标题不同选项」（8 项）
+python selftest_captcha.py          # 滑块验证码兜底（8 项）
+python selftest_chain.py            # TikuChain 顺序回退 / 题号预处理 / BOM（14 项）
+python selftest_exam.py             # 考试看板解析与提醒去重（12 项）
+python selftest_exam_flow.py        # 考试作答流程（3 项）
+python selftest_exam_gate.py        # 考试门槛等待逻辑（8 项）
+python selftest_exam_take.py        # 考试作答模块（18 项）
+python selftest_icodef.py           # TikuIcodef（网课小工具 / GO题）（18 项）
+python selftest_multi_choice.py     # 多选题「逐项判断」（9 项）
+python selftest_overview.py         # 所有账号进度总览（10 项）
+python selftest_progress.py         # 课程进度 / 分数解析（7 项）
+python selftest_progress_recheck.py # 刷完自动复核进度 / 变小报警（23 项）
+python selftest_provider_order.py   # AI 优先 / 题库优先开关（16 项）
+python selftest_special_cards.py    # 特殊任务点 live/read/vote 识别（25 项）
+python selftest_worker.py           # worker 线程自愈（5 项）
 ```
 
 真实网络冒烟（**会消耗 ANEVOL 额度**）：

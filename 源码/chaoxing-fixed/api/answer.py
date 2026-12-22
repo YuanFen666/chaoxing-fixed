@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from re import sub
 from typing import Optional
@@ -186,6 +187,43 @@ class AnswerKeyDAO(CacheDAO):
         # 所以这里必须显式把默认值传下去。
         super().__init__(file or self.DEFAULT_CACHE_FILE)
 
+    def get_cache(self, question: str):
+        """
+        查一条已核验答案：精确键 -> 模糊键（题干一致 + 选项 Jaccard>=0.8）-> 低置信拒绝。
+
+        低置信（agree<3）的键返回 None，让上层继续走 cache/题库/AI —— 这些键要么是
+        早期模型共识不足时写进来的，要么来自批改页导入，宁可多问一次 AI 也不用它。
+        """
+        question = (question or "").strip()
+        data = self._read_cache()
+        ans = data.get(question)
+        if ans:
+            if question in _unreliable_keys():
+                logger.info("答案库命中但属低置信（agree<3），跳过、改用 AI：{}".format(
+                    question[:60]))
+                return None
+            return ans
+        title, sep, opts = question.partition("||")
+        if not sep:
+            return None
+        cands = _fuzzy_index().get(title.strip()) or []
+        if not cands:
+            return None
+        mine = _opt_tokens(opts)
+        unrel = _unreliable_keys()
+        best_score, best_ans = 0.0, None
+        for c_opts, c_key, c_ans in cands:
+            if c_key in unrel or not c_ans:
+                continue
+            sc = _jaccard(mine, _opt_tokens(c_opts))
+            if sc > best_score:
+                best_score, best_ans = sc, c_ans
+        if best_score >= _FUZZY_MIN_JACCARD and best_ans:
+            logger.info("答案库模糊命中（选项相似度 {:.2f}）：{} -> {}".format(
+                best_score, question[:60], best_ans))
+            return best_ans
+        return None
+
     def add_cache(self, question: str, answer: str, source: str = "") -> None:
         """写入一条已核验答案（source 仅用于日志追溯）。"""
         question = (question or "").strip()
@@ -200,6 +238,86 @@ class AnswerKeyDAO(CacheDAO):
             self._write_cache(data)
         if source:
             logger.debug("正确答案库写入（{}）：{} -> {}".format(source, question[:40], answer))
+
+
+# ── 2026-12-03 答案库「模糊命中」+「低置信门控」 ─────────────────────
+# 背景：平台把选项措辞改一个字（标点/空格/顿号/全角）整题就掉命中，
+# 日志里的「找到答案但答案未能匹配」有相当一部分出在这里。
+# 做法：精确键没中时，若「题干完全一致」且「选项集合 Jaccard ≥ 0.8」，复用那条答案。
+# 另外 agree<3 的答案由 sync_key.py 列进 answer_key_unreliable.json，
+# 命中它们不直接用，交给 AI 重新作答（宁可多一次调用，也不吃可能错的库答案）。
+_FUZZY_MIN_JACCARD = 0.8
+_FUZZY_STATE = {"key_mtime": None, "index": {}, "unrel_mtime": None, "unrel": set()}
+_FUZZY_LOCK = threading.RLock()
+
+
+def _opt_tokens(text):
+    """把选项块拆成「去掉序号与标点后的选项文本」集合。"""
+    if not text:
+        return set()
+    out = set()
+    for line in str(text).split("\n"):
+        t = re.sub(r"^\s*[A-Ha-h\uff21-\uff28\uff41-\uff48]\s*[.\u3001\uff0e)\uff09:\uff1a]?\s*",
+                   "", line.strip())
+        t = re.sub(r"[^\w\u4e00-\u9fff]+", "", t)
+        if t:
+            out.add(t)
+    return out
+
+
+def _jaccard(a, b):
+    if not a or not b:
+        return 0.0
+    return len(a & b) / float(len(a | b))
+
+
+def _ak_path():
+    return Path(AnswerKeyDAO.DEFAULT_CACHE_FILE)
+
+
+def _fuzzy_index():
+    """题干 -> [(选项块, 完整键, 答案)]；按 mtime 缓存，答案库一改自动重建。"""
+    fp = _ak_path()
+    try:
+        mt = fp.stat().st_mtime
+    except OSError:
+        return {}
+    with _FUZZY_LOCK:
+        if _FUZZY_STATE["key_mtime"] == mt:
+            return _FUZZY_STATE["index"]
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            return _FUZZY_STATE["index"]
+        idx = {}
+        for k, v in data.items():
+            title, sep, opts = k.partition("||")
+            if not sep:
+                continue
+            idx.setdefault(title.strip(), []).append((opts, k, v))
+        _FUZZY_STATE["index"] = idx
+        _FUZZY_STATE["key_mtime"] = mt
+        return idx
+
+
+def _unreliable_keys():
+    """agree<3 的键集合；文件不存在就是空集。"""
+    fp = _ak_path().with_name("answer_key_unreliable.json")
+    try:
+        mt = fp.stat().st_mtime
+    except OSError:
+        return set()
+    with _FUZZY_LOCK:
+        if _FUZZY_STATE["unrel_mtime"] == mt:
+            return _FUZZY_STATE["unrel"]
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            got = set(data) if isinstance(data, dict) else set(data or [])
+        except Exception:
+            got = set()
+        _FUZZY_STATE["unrel"] = got
+        _FUZZY_STATE["unrel_mtime"] = mt
+        return got
 
 
 _ANSWER_KEY_LOCK = threading.RLock()
@@ -300,19 +418,48 @@ class Tiku:
     def config_set(self,config):
         self._conf = config
 
+    _config_path_logged = False
+
     def _get_conf(self):
         """
         从默认配置文件查询配置, 如果未能查到, 停用题库
         """
+        # 【2026-11-08】把"到底读的是哪份 config.ini"写进日志。
+        # 动机：配置是按**当前工作目录**找的（CONFIG_PATH = cwd/config.ini），
+        # 所以从别的目录启动、或者配置挪了位置，程序不会报错，只会读不到、
+        # 然后悄悄退回默认值——表现为"我明明改了却没生效"，而且日志里看不出来。
+        # 现在每次启动打一行绝对路径，改完对不上就能立刻定位。
+        _path = os.path.abspath(self.CONFIG_PATH)
         try:
             config = configparser.ConfigParser()
             # utf-8-sig 兼容带 BOM 的配置文件（记事本另存为 UTF-8 会加 BOM）
             config.read(self.CONFIG_PATH, encoding="utf-8-sig")
+            if not Tiku._config_path_logged:
+                Tiku._config_path_logged = True
+                logger.info("配置文件 -> {}（改完重启程序生效）".format(_path))
             return config['tiku']
         except (KeyError, FileNotFoundError):
-            logger.info("未找到tiku配置, 已忽略题库功能")
+            logger.info("未找到tiku配置, 已忽略题库功能（找的是: {}）".format(_path))
             self.DISABLE = True
             return None
+    @staticmethod
+    def _cache_key(title: str, options: str = "") -> str:
+        """
+        缓存 / 答案库的键：**归一化标题 + 选项集合**。
+
+        【为什么必须带选项】学习通里「下列描述正确的是( )」这类标题会重复出现在
+        **多道不同的题**上（实测一次测验里就有 4 道：题干一字不差，只有选项不同、
+        题目 id 不同）。只按标题做键的话，第 1 道题的答案会被第 2/3/4 道全部命中，
+        答案就串了；而且一旦写进缓存，往后每次都串 —— 这是"部分题答不上、
+        分数上不去"的主因，比模型准确率影响大得多。
+
+        选项先**排序**再拼：选项顺序（含自洽性投票打乱顺序）不影响命中。
+        没有选项的题（判断题）退化成纯标题键，和以前一样。
+        """
+        opts = "\n".join(sorted(
+            x.strip() for x in str(options or "").split("\n") if x.strip()))
+        return "{}||{}".format(title, opts) if opts else title
+
     def query(self,q_info:dict) -> Optional[str]:
         if self.DISABLE:
             return None
@@ -324,11 +471,15 @@ class Tiku:
         _legacy_title = q_info['title']
         q_info['title'] = normalize_title(q_info['title'])
         logger.debug(f"处理后标题：{q_info['title']}")
-        # 老缓存里存的是旧归一化形式（没去题型标记），读的时候两个键都试一下，
-        # 避免升级后已有的缓存全部命中不了
-        _lookup_titles = [q_info['title']]
+        # 【2026-09-30 关键修复】缓存键必须带上选项。
+        # 学习通里「下列描述正确的是( )」这类标题会**重复出现在多道不同的题**上
+        # （实测一次测验里就有 4 道：题干一字不差，只有选项不同、题目 id 不同）。
+        # 只按标题做键 → 第 1 道的答案会被第 2/3/4 道全部命中 → 答案被串在一起，
+        # 而且一旦写进缓存就永远串下去。这是"部分题目答不上 / 分数上不去"的主因。
+        _opts = q_info.get('options', '') or ''
+        _lookup_titles = [self._cache_key(q_info['title'], _opts)]
         if _legacy_title != q_info['title']:
-            _lookup_titles.append(_legacy_title)
+            _lookup_titles.append(self._cache_key(_legacy_title, _opts))
 
         # 【最优先】正确答案库：已核验过的答案 —— 不花钱、不走网络、而且可信
         try:
@@ -363,7 +514,7 @@ class Tiku:
                 # 所以 AI 类把 CACHE_RESULTS 置 False：它的答案每次都重新问，
                 # 关闭思考模式后一问约 ¥0.0001，代价可以忽略。
                 if getattr(self, "CACHE_RESULTS", True):
-                    cache_dao.add_cache(q_info['title'], answer)
+                    cache_dao.add_cache(self._cache_key(q_info['title'], _opts), answer)
                 logger.info(f"从{self.name}获取答案：{q_info['title']} -> {answer}")
                 if check_answer(answer, q_info['type'], self):
                     return answer
@@ -939,9 +1090,19 @@ class AI(_AnswerNormalizeMixin, Tiku):
     def _multi_mode(self) -> str:
         """
         多选题的解法，来自 config.ini 的 multi_choice_mode：
-            per_option（默认）逐项判断 —— 每个选项单独问一次是非题
-            all                一次性问（旧行为，一次吐出所有正确项）
-        写错/留空都按 per_option 算。
+            all（默认，2026-11-08 起）一次性问 —— 一次吐出所有正确项
+            per_option               逐项判断 —— 每个选项单独问一次是非题
+        写错/留空都按 all 算。
+
+        【为什么默认从 per_option 翻成 all】2026-10-08 那轮报"两种问法打平
+        （82% vs 79%）"，但它的标尺是 cache.json 里的历史答案，其中 41.3% 是
+        **我们自己写进去的**（自评偏差）。2026-11-08 换成多模型共识标尺
+        （v4-pro / glm-5.3 / qwen3.8-max / kimi-k3，≥3/4 一致才算标准答案）重测：
+            调参集 n=53 多选：逐项 75.5%  vs 一次性 90.6%（关思考）
+                              逐项 84.9%  vs 一次性 100.0%（开思考）
+            留出集 n=36 多选：关+逐项 69.4%  ->  开+一次性 91.7%
+        逐项判断稳定更差，还多花 4 倍调用。per_option 仍可用（显式写配置即可），
+        只是不再是默认。
 
         【为什么写得这么小心】_conf 是框架注入的，取值时可能还没有（比如单元测试
         里直接 new 出来的实例）。这里要是抛异常，整条题库链都会跟着挂 ——
@@ -949,11 +1110,39 @@ class AI(_AnswerNormalizeMixin, Tiku):
         """
         try:
             conf = getattr(self, "_conf", None) or {}
-            v = (conf.get("multi_choice_mode") or "per_option")
+            v = (conf.get("multi_choice_mode") or "all")
         except Exception:  # noqa: BLE001
-            return "per_option"
+            return "all"
         v = str(v).strip().lower()
-        return v if v in ("per_option", "all") else "per_option"
+        return v if v in ("per_option", "all") else "all"
+
+    def _letter_mode(self) -> bool:
+        """
+        选择题「答案形态」开关，来自 config.ini 的 ai_answer_style：
+
+            content（默认）去掉 "A." 标号，要求模型回**选项内容**（一直以来的行为）
+            letter         **保留** "A. 甲" 标号，要求模型**只回字母**
+
+        【为什么加这个开关】2026-10-08 看了自己调用的题库 ANEVOL 的官方文档
+        （https://tiku.anevol.cn/docs/search ，本地留档 工具脚本\\anevol_docs_search.html）：
+        它的 /api/search **不是题库检索，而是 AI 答题**（响应里回 model / using_backup）。
+        而它的做法正是"**带标号选项进去 → 字母出来**"，全程**没有**"内容 → 选项"的
+        反向匹配环节。我们相反：把标号洗掉、要模型复述选项原文，再靠框架做**子序列匹配**
+        去找选项 —— 模型一旦改写、换同义词、丢一个标点，这一步就会落到错选项上，
+        是**我们独有的**一个易错环节。所以做成开关，用 cache.json（1117 条带选项的真实
+        题目）做 A/B 实测，谁准用谁（见 selftest_ai_answer_style.py 与实测结论）。
+
+        与 randomOptions（选项乱序）无关：letters 里我们发出去的就是**页面显示顺序**，
+        拿回的字母按**同一个列表**的索引换成选项内容再提交，从不依赖页面显示的字母。
+
+        取值异常绝不抛 —— _conf 由框架注入、单测里可能是空的，宁可退回旧行为。
+        """
+        try:
+            conf = getattr(self, "_conf", None) or {}
+            v = str(conf.get("ai_answer_style") or "content").strip().lower()
+        except Exception:  # noqa: BLE001
+            return False
+        return v == "letter"
 
     @staticmethod
     def _parse_yes_no(raw):
@@ -1029,14 +1218,21 @@ class AI(_AnswerNormalizeMixin, Tiku):
                   "请只判断这一个选项的说法是否正确，不要考虑其它选项。"
                   "以json格式输出：{\"Answer\": [\"对\"]} 或 {\"Answer\": [\"错\"]}。"
                   "除此之外不要输出任何多余的内容，也不要使用MD语法。")
+        _course = str(q_info.get('course') or '').strip()
+        _chapter = str(q_info.get('chapter') or '').strip()
+        course_head = ""
+        if _course:
+            course_head += "课程：{}\n".format(_course)
+        if _chapter:
+            course_head += "章节：{}\n".format(_chapter)
         picks = []
         for idx, opt in enumerate(options_list, 1):
             completion = self._chat(
                 model=self.model,
                 messages=[
                     {"role": "system", "content": system},
-                    {"role": "user", "content": "题目：{}\n待判断的选项：{}".format(
-                        q_info.get('title', ''), opt)},
+                    {"role": "user", "content": "{}题目：{}\n待判断的选项：{}".format(
+                        course_head, q_info.get('title', ''), opt)},
                 ],
             )
             if completion is None:
@@ -1059,6 +1255,82 @@ class AI(_AnswerNormalizeMixin, Tiku):
                         "判定为不可靠，退回一次性问法".format(len(picks)))
             return None
         return "\n".join(picks)
+
+    def _answer_from_json_text(self, text):
+        """从一段文本里抠出 Answer 字段（键名大小写不敏感），拿不到返回 None。"""
+        obj = None
+        try:
+            obj = json.loads(remove_md_json_wrapper(text))
+        except Exception:  # noqa: BLE001
+            try:
+                obj = json.loads(text)
+            except Exception:  # noqa: BLE001
+                return None
+        if not isinstance(obj, dict):
+            return None
+        val = obj.get("Answer")
+        if val is None:
+            for k, v in obj.items():
+                if str(k).strip().lower() in ("answer", "答案"):
+                    val = v
+                    break
+        if val is None:
+            return None
+        if isinstance(val, (list, tuple)):
+            out = "\n".join(str(x) for x in val if str(x).strip())
+        else:
+            out = str(val)
+        out = out.strip()
+        return out or None
+
+    def _salvage_answer(self, raw, letters_only=False):
+        """模型没吐合法 JSON 时的兜底解析 —— 把"丢一题"变成"尽量救回来"。
+
+        【为什么要它】生产里的解析只有一条路：
+            json.loads(remove_md_json_wrapper(content))['Answer']
+        模型多打一句"答案是 A"、把 Answer 写成小写 answer、或者干脆只回裸字母，
+        整道题就直接返回 None —— 不提交、也不重试，等于白问一次。
+        实测（.workbuddy/tmp/bench2，n=218）letter 模式空答案为 0/218，但 content
+        模式出现过 1/218；混排题型里更容易触发。这种"静默丢题"比"猜一个"更亏：
+        猜还有 1/N 的概率对，丢了是 0%。
+
+        返回：救回来就返回文本（字母形态如 "A"），救不回来返回 None。
+        """
+        try:
+            raw = str(raw or "")
+        except Exception:  # noqa: BLE001
+            return None
+        if not raw.strip():
+            return None
+
+        # 1) 正文里夹了个 JSON 对象（常见：先说一句解释再给 JSON）
+        m = re.search(r"\{[\s\S]*\}", raw)
+        if m:
+            got = self._answer_from_json_text(raw[m.start():m.end()])
+            if got:
+                return got
+
+        # 2) 正文本身就像 Answer 字段 / 裸 JSON 片段
+        got = self._answer_from_json_text(raw)
+        if got:
+            return got
+
+        # 3) 字母模式：正文里挑孤立的 A-H
+        #    只在"输出基本就是字母"时认，避免把英文句子里的字母当答案。
+        if letters_only:
+            cand = re.findall(r"(?<![A-Za-z])([A-Ha-h])(?![A-Za-z])", raw)
+            uniq = []
+            for c in cand:
+                c = c.upper()
+                if c not in uniq:
+                    uniq.append(c)
+            only_letters = re.sub(r"[^A-Ha-h]", "", raw)
+            body_len = len(raw.strip())
+            # 只有一个候选字母时放宽（"答案是 A。" 这种），多个候选就要看字母占比
+            if uniq and body_len <= 40 and (len(uniq) == 1 or
+                                            len(only_letters) >= max(1, body_len // 3)):
+                return "\n".join(uniq)
+        return None
 
     def _query(self, q_info: dict):
         # ---- 自洽性投票（self_consistency > 1 时启用）----
@@ -1102,7 +1374,37 @@ class AI(_AnswerNormalizeMixin, Tiku):
 
         # 去掉 "A." / "A、" 之类标号后再喂给模型，防止模型直接回字母而非内容
         options_list = self._split_options(q_info)
-        options = "\n".join(options_list)
+        # 【2026-10-08】ai_answer_style=letter 时反其道而行：**保留标号**，并让模型
+        # 只回字母（下面 Prompt 里配合）。字母 -> 索引 -> options_list[i]，不经过
+        # "内容→选项"的子序列匹配，少一个易错环节。详见 _letter_mode()。
+        letter_mode = (self._letter_mode()
+                       and q_info.get('type') in ('single', 'multiple')
+                       and len(options_list) > 1)
+        if letter_mode:
+            options = "\n".join("{}. {}".format(_ANEVOL_LETTERS[i], c)
+                                for i, c in enumerate(options_list))
+        else:
+            options = "\n".join(options_list)
+
+        # ---- 课程语境（2026-11-10 实测新增）----
+        # 【为什么】同一道题放在不同课程里，正确选项经常不同（中医养生学说"形神合一"，
+        #   马原里就没有这个概念）。实测（《中医养生学》真卷 84 题有共识金标）：
+        #   题面开头只加一行「课程：中医养生学」，严格计分 78/84 = 92.9% → 81/84 = 96.4%，
+        #   没有一题变差；把课程名换成错的（「高等数学」）只有 79/84 = 94.0%，
+        #   说明提升来自课程语境本身，不是"多打一行字"的心理作用。
+        # 【2026-11-11 再加一行章节名】文科物理 74 道真卷题 A/B：带章节 69/74 = 93.2%、
+        #   不带 67/74 = 90.5%，+2 题（+2.7 点），没有一题变差，成本每题多 3~4 个输入 token。
+        #   章节名由 base.py 的 study_work 塞进 q_info['chapter']；整卷考试没有章节，这一行不出现。
+        # 【怎么来的】exam_take.py 的 ExamTaker.ask() 把课程名塞进 q_info['course']，
+        #   base.py 章节作业那条路塞的是当前课程名；没有课程名时这里就是空串，
+        #   prompt 与旧版完全一致（向后兼容）。
+        _course = str(q_info.get('course') or '').strip()
+        _chapter = str(q_info.get('chapter') or '').strip()
+        course_head = ""
+        if _course:
+            course_head += "课程：{}\n".format(_course)
+        if _chapter:
+            course_head += "章节：{}\n".format(_chapter)
 
         # ---- 多选题：逐项判断 ----
         # 【为什么】实考数据（2026-09-15，85 题）按题型拆开：
@@ -1127,30 +1429,49 @@ class AI(_AnswerNormalizeMixin, Tiku):
 
         # 判断题目类型
         if q_info['type'] == "single":
+            _sys = ("本题为单选题，你只能选择一个选项。请根据题目和选项回答问题，"
+                    "只填写正确选项前面的那个大写字母，以json格式输出，"
+                    "示例回答：{\"Answer\": [\"A\"]}。"
+                    "除此之外不要输出任何多余的内容，也不要使用MD语法。"
+                    ) if letter_mode else (
+                "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料")
             completion = self._chat(
                 model = self.model,
                 messages=[
                     {
                         "role": "system",
-                        "content": "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
+                        "content": _sys
                     },
                     {
                         "role": "user",
-                        "content": f"题目：{q_info['title']}\n选项：{options}"
+                        "content": f"{course_head}题目：{q_info['title']}\n选项：\n{options}"
                     }
                 ]
             )
         elif q_info['type'] == 'multiple':
+            # 2026-11-10 改：原提示词写「你必须选择两个或以上选项」，那句是错的——
+            # 题库里确实存在「标称多选、正确答案只有一个」的题，被这句逼着多选一个，
+            # 这类题就永远答不对（两张真题卷里 gold 只有一个字母的有 #43 #49 #53 / #45 #52）。
+            # 实测（multi_single.py，116 道多选，同一模型 deepseek-v4.1-flash）：
+            #   允许单选 vs 强制两个：真题卷 71.4%→78.6%、76.9%→84.6%（各 +2 分），
+            #   离线集 95.5%→94.4%（-1 题），分值合计 213→215。
+            _sys = ("本题为多选题，正确选项可能有一个，也可能有多个，请选出所有正确的选项，"
+                    "不多选也不少选。请根据题目和选项回答问题，"
+                    "只填写所有正确选项前面的大写字母，以json格式输出，"
+                    "示例回答：{\"Answer\": [\"A\", \"C\"]}。"
+                    "除此之外不要输出任何多余的内容，也不要使用MD语法。"
+                    ) if letter_mode else (
+                "本题为多选题，正确选项可能有一个，也可能有多个，请选出所有正确的选项，不多选也不少选，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料")
             completion = self._chat(
                 model = self.model,
                 messages=[
                     {
                         "role": "system",
-                        "content": "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
+                        "content": _sys
                     },
                     {
                         "role": "user",
-                        "content": f"题目：{q_info['title']}\n选项：{options}"
+                        "content": f"{course_head}题目：{q_info['title']}\n选项：\n{options}"
                     }
                 ]
             )
@@ -1164,7 +1485,7 @@ class AI(_AnswerNormalizeMixin, Tiku):
                     },
                     {
                         "role": "user",
-                        "content": f"题目：{q_info['title']}"
+                        "content": f"{course_head}题目：{q_info['title']}"
                     }
                 ]
             )
@@ -1178,7 +1499,7 @@ class AI(_AnswerNormalizeMixin, Tiku):
                     },
                     {
                         "role": "user",
-                        "content": f"题目：{q_info['title']}"
+                        "content": f"{course_head}题目：{q_info['title']}"
                     }
                 ]
             )
@@ -1192,7 +1513,7 @@ class AI(_AnswerNormalizeMixin, Tiku):
                     },
                     {
                         "role": "user",
-                        "content": f"题目：{q_info['title']}"
+                        "content": f"{course_head}题目：{q_info['title']}"
                     }
                 ]
             )
@@ -1211,14 +1532,17 @@ class AI(_AnswerNormalizeMixin, Tiku):
                 text = str(answer)
             text = text.strip()
         except Exception:  # noqa: BLE001
-            content = ""
+            raw = ""
             try:
-                content = str(completion.choices[0].message.content)[:200]
+                raw = str(completion.choices[0].message.content or "")
             except Exception:  # noqa: BLE001
                 pass
-            logger.error("无法解析大模型输出内容 -> {}".format(content))
-            self._cb_report(False)
-            return None
+            text = self._salvage_answer(raw, letters_only=letter_mode) or ""
+            if not text:
+                logger.error("无法解析大模型输出内容 -> {}".format(raw[:200]))
+                self._cb_report(False)
+                return None
+            logger.warning("模型输出不是合法 JSON，已用兜底解析救回 -> {}".format(raw[:120]))
 
         if not text:
             self._cb_report(False)
@@ -1227,6 +1551,34 @@ class AI(_AnswerNormalizeMixin, Tiku):
         self._cb_report(True)
         # 走和题库一样的归一化：字母->选项原文、单选净化、判断题归一化
         return self._normalize_text_answer(text, q_info.get('type', ''), options_list)
+
+    def _build_headers(self):
+        """组装自定义请求头。
+
+        为什么需要这个：`opencode` 的 Go 订阅端点
+        （https://opencode.ai/zen/go/v1）**强制**要求带 `x-opencode-session`，
+        不带直接 400 {"type":"MissingSessionID"}，一个题都答不出来。它不是鉴权，
+        只是个路由标签，随便一个 uuid 就行，所以这里自动补，省得人去手填。
+
+        其它厂商（需要 fixed header 的网关、要传 x-api-key 的代理）可以在
+        config.ini 的 [tiku] 段写：
+            extra_headers = X-Api-Key:abc123; X-Org:foo
+        用分号或换行分隔，冒号第一次出现处切开，值里可以再带冒号。
+        """
+        headers = {}
+        raw = (self._conf.get('extra_headers') or '').strip()
+        for part in re.split(r"[;\n]+", raw):
+            part = part.strip()
+            if not part or ':' not in part:
+                continue
+            k, v = part.split(':', 1)
+            k, v = k.strip(), v.strip()
+            if k and v:
+                headers[k] = v
+        if 'opencode.ai' in self.endpoint:
+            if not any(k.lower() == 'x-opencode-session' for k in headers):
+                headers['x-opencode-session'] = str(uuid.uuid4())
+        return headers
 
     def _init_tiku(self):
         self.endpoint = (self._conf.get('endpoint') or '').strip()
@@ -1247,19 +1599,37 @@ class AI(_AnswerNormalizeMixin, Tiku):
             self.DISABLE = True
             return
 
+        headers = self._build_headers()
         try:
             if self.http_proxy:
                 self.client = OpenAI(http_client=httpx.Client(proxy=self.http_proxy),
-                                     base_url=self.endpoint, api_key=self.key)
+                                     base_url=self.endpoint, api_key=self.key,
+                                     default_headers=headers or None)
             else:
-                self.client = OpenAI(base_url=self.endpoint, api_key=self.key)
+                self.client = OpenAI(base_url=self.endpoint, api_key=self.key,
+                                     default_headers=headers or None)
         except Exception as e:  # noqa: BLE001
             logger.error("AI 兜底创建客户端失败，已跳过 -> {}: {}".format(type(e).__name__, e))
             self.DISABLE = True
             return
 
-        logger.info("AI 兜底已加载 -> 接口: {} , 模型: {} (最小间隔 {}s)".format(
-            self.endpoint, self.model, self.min_interval_seconds))
+        # 【2026-11-08】把三个真正影响正确率的开关写进日志。
+        # 为什么非记不可：这些开关全在 config.ini 里，写错/漏写**不会报错**——
+        # 比如 thinking 少个字母就静默回落到别的档位、multi_choice_mode 写错就
+        # 静默走另一条路，日志里一个字都看不出来，只能靠"分数变低了"反推
+        # （config.ini 里"API 名写错不报错、只会悄悄变笨"是同一类坑）。
+        # 实测这三项从"关思考+逐项判断"改到"开思考(low)+一次性"，
+        # 留出集正确率 84.1% -> 94.9%，所以它们值得在每次启动时露一面。
+        _mode = str((self._conf or {}).get("thinking") or "low").strip().lower()
+        _eff = str((self._conf or {}).get("reasoning_effort") or "low").strip().lower()
+        logger.info("AI 兜底已加载 -> 接口: {} , 模型: {} (最小间隔 {}s , 附加请求头: {})".format(
+            self.endpoint, self.model, self.min_interval_seconds,
+            "、".join(headers) if headers else "无"))
+        logger.info("AI 答题开关 -> 思考: {} / 强度: {} | 多选: {} | 形态: {}".format(
+            "开" if _mode != "disabled" else "关",
+            _eff if _mode != "disabled" else "-",
+            self._multi_mode(),
+            "letter(只回字母)" if self._letter_mode() else "content(回选项原文)"))
 class SiliconFlow(Tiku):
     """硅基流动大模型答题实现"""
     def __init__(self):
@@ -1391,7 +1761,13 @@ _ANEVOL_READ_TIMEOUT = 40
 # 额度/付费类致命错误（上游 AI 返回 HTTP 402「Payment Required」等）：
 # 这种情况重试一万次也没用，直接长时间熔断并提示用户去查账单。
 _ANEVOL_FATAL_WORDS = (
-    "payment required", "insufficient", "quota", "credit",
+    # 【2026-10-17 关键修复】旧写法是裸词 ("payment required", "insufficient", "quota", "credit", …)。
+    #   裸词 quota / insufficient 太宽：OpenAI 兼容接口把 RPM/TPM 限流也标成
+    #   'type': 'quota_exceeded'（实测上游原文 'rpm exhausted'），
+    #   于是**限流被当成欠费** -> 题库被熔断 600 秒。
+    #   10-08 真实触发过一次：题库停摆 11 分钟、窗口内 27 道题被强行推给 AI。
+    #   改窄：只认真正的账单信号（insufficient_quota / insufficient balance）。
+    "payment required", "insufficient_quota", "insufficient balance", "credit",
     "余额不足", "额度不足", "欠费", "充值", "配额不足", "余额", "额度",
 )
 _ANEVOL_FATAL_PAUSE = 600
@@ -1606,6 +1982,22 @@ class TikuAnevol(_AnswerNormalizeMixin, Tiku):
                         logger.warning("ANEVOL 响应异常 -> {}".format(last_err))
                     elif body.get("code") == 1:
                         self._cb_report(True)
+                        # 【2026-10-08 新增】把服务端这次**实际用的模型**记下来。
+                        # ANEVOL 的 /api/search 本质是"AI 中转"（官方文档存
+                        # 工具脚本\anevol_docs_search.html）：响应里的 model 是它这次
+                        # 真调的模型，using_backup=true 表示主模型失败、自动走了备用模型。
+                        # 以前这两项被直接丢掉 —— 花着钱却不知道买的是哪个模型，排查
+                        # "为什么它比我准"时手里没有一手数据。只记日志，**不动答案**。
+                        # 用 last-model 去重，避免每题刷一行把日志淹了。
+                        _model = str(body.get("model") or "").strip()
+                        _backup = bool(body.get("using_backup"))
+                        _tag = "{}|{}".format(_model, _backup)
+                        if _tag != getattr(self, "_last_model_tag", None):
+                            self._last_model_tag = _tag
+                            if _model or _backup:
+                                logger.info("ANEVOL 实际使用模型 -> {}{}".format(
+                                    _model or "(未返回)",
+                                    "  ★备用模型(主模型失败)" if _backup else ""))
                         return str(body.get("answer", "")).strip()
                     else:
                         reason = self._reason_from_json(body) or "(无消息)"
@@ -1943,6 +2335,30 @@ def _available_provider_names():
     return out
 
 
+def _apply_provider_order(names, order):
+    """
+    「AI 优先 / 题库优先」的顺序调整：**只搬 AI 的位置，不增删任何来源**。
+
+        ai   / ai_first   -> AI 提到最前：AI 便宜（关思考后约 ¥0.0001/题）、也不会
+                             跟着题库里「有这道题但答案是错的」一起错，题库退成兜底。
+        tiku / tiku_first -> AI 压到最后：题库先上，只有题库搜不到才花 AI 的钱
+                             （题库按次计费，没命中也要付 ¥0.0015/次）。
+        其它（空 / auto / 写错）-> 原样返回，和以前的配置方式完全一致，不做任何猜测。
+
+    按下标搬而不是用 `n is not ...` 过滤：字符串可能被驻留成同一个对象，
+    `provider = AI,AI` 那种写法会被一次删掉两个。
+    """
+    order = str(order or "").strip().lower()
+    idx = next((i for i, n in enumerate(names) if str(n).upper() == "AI"), None)
+    if idx is None:
+        return list(names)
+    if order in ("ai", "ai_first", "ai-first"):
+        return [names[idx]] + names[:idx] + names[idx + 1:]
+    if order in ("tiku", "tiku_first", "tiku-first"):
+        return names[:idx] + names[idx + 1:] + [names[idx]]
+    return list(names)
+
+
 class TikuChain(Tiku):
     """
     多题库顺序回退（config.ini 里 provider 写多个类名即可启用）：
@@ -1952,6 +2368,15 @@ class TikuChain(Tiku):
     好处：先问又快又免费的，只有它搜不到时才去问慢的/花钱的。
     每个子题库各自保留自己的缓存、限流和熔断，互不影响。
     """
+
+    # 【2026-10-17 关键修复】链自己也不能写缓存，与 class AI 同理。
+    # 踩到的坑：query() 的落盘判断是 getattr(self, "CACHE_RESULTS", True)，
+    #   而运行时真正跑的是 TikuChain（provider 含逗号 -> api/answer.py:438-441），
+    #   于是 AI 的答案**绕过 AI.CACHE_RESULTS=False**、由链写进了 cache.json。
+    #   后果：AI 第一次答错的题被永久冻结，以后无论怎么改配置、题库多准都没机会纠正
+    #   （同款事故已发生过一次：隋唐史 19 题全靠缓存秒答、只考了 71 分）。
+    # 副作用：题库答过的题仍会命中缓存秒答（本来就是这个设计）。
+    CACHE_RESULTS = False
 
     def __init__(self) -> None:
         super().__init__()
@@ -1963,6 +2388,13 @@ class TikuChain(Tiku):
     def _init_tiku(self):
         raw = self._conf.get("provider") or ""
         names = [n.strip() for n in re.split(r"[,;，、\s]+", raw) if n.strip()]
+
+        # 「AI 优先 / 题库优先」开关（config.ini 的 [tiku] provider_order，或启动脚本传的
+        # --provider-order）。重排逻辑在模块级 _apply_provider_order()，方便离线自测。
+        order = str(self._conf.get("provider_order") or "").strip().lower()
+        names = _apply_provider_order(names, order)
+        logger.info("查询顺序（provider_order={}）: {}".format(
+            order or "配置原序", " -> ".join(names)))
         _requested = list(names)
 
         for cls_name in names:

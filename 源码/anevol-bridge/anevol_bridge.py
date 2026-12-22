@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # ---------------------------------------------------------------------------
 # 用户配置区
 # ---------------------------------------------------------------------------
-ANEVOL_TOKEN = ""
+ANEVOL_TOKEN = ""  # 留空：改读环境变量 ANEVOL_TOKEN 或同目录 anevol_token.txt，勿把真实 token 提交到仓库
 ANEVOL_URL = "https://tiku.anevol.cn/api/search"
 
 

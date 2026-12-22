@@ -269,7 +269,7 @@ def main():
     chain.query({"title": "题11", "options": OPTIONS, "type": "single"})
     prompt = FakeOpenAI.completions.seen_prompts[-1]
     user_msg = [m for m in prompt if m["role"] == "user"][0]["content"]
-    ok = ("选项：实事求是, 群众路线" in user_msg and "A. 实事求是" not in user_msg)
+    ok = ("选项：\n实事求是, 群众路线" in user_msg and "A. 实事求是" not in user_msg)
     results.append(report("喂给模型的选项已去掉 'A.' 标号", ok,
                           "  user 内容={!r}".format(user_msg)))
 

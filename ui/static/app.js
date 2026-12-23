@@ -74,10 +74,13 @@ function courseCard(c) {
 
 function renderDash() {
   if (!S) return;
-  const cards = S.courses || [];
+  // 概览卡片跟随当前所选账号的进度，不再固定显示旧的全局 progress.json
+  const cards = PROG ? (PROG.rows || []) : (S.courses || []);
   $('#course-cards').innerHTML = cards.length
     ? cards.map(courseCard).join('')
-    : '<div class="card empty">还没有分数数据，去「课程与分数」点一次「刷新分数」</div>';
+    : (PROG && PROG.loading
+      ? `<div class="card empty">正在读取账号 ${esc(PROG.acc)} 的进度与分数…</div>`
+      : '<div class="card empty">这个账号还没有分数数据，去「课程与分数」点一次「刷新分数」</div>');
 
   // 答题流水
   const c = S.log.counts || {};
@@ -252,6 +255,7 @@ $('#nav-videos');
 let ACCS = [];          // config [accounts] 每行：{index, phone, pwd}
 let EXE_NAMES = {};     // 探测到的平台昵称 {index: "184****89"}
 let ACC_SHOW = false;   // 账号页是否显示明文密码
+const ACC_KEY = 'chaoxing_console_account_v2';
 
 function maskPhone(p) {
   p = String(p || '');
@@ -268,9 +272,19 @@ async function loadAccounts(probe) {
     : ((d.cfg && d.cfg.rows) || []).map((r) => ({ index: r.index, name: maskPhone(r.phone) }));
   const opts = '<option value="0">最近一次读取的分数</option>'
     + list.map((r) => `<option value="${r.index}">[${r.index}] ${esc(r.name)}</option>`).join('');
+  // 先记住原来选的账号，再重建下拉。以前先 innerHTML 再读 value，值永远被重置成
+  // 第一项「0 / 最近一次读取」，于是每次进页面都变成看旧的全局快照。
+  const sel = $('#acc');
+  const before = sel ? sel.value : '';
+  let saved = '';
+  try { saved = localStorage.getItem(ACC_KEY) || ''; } catch { saved = ''; }
   $('#acc').innerHTML = opts;
-  const keep = $('#acc').value;
-  $('#acc').value = (keep && $$('#acc option').some((o) => o.value === keep)) ? keep : '0';
+  const prefer = before || saved;
+  const has = (v) => v && $$('#acc option').some((o) => o.value === v);
+  // 没有用户主动选过的账号时，默认看「最近一次读取的分数」；
+  // 后端会从各账号快照里挑最新的，而不是退回旧的全局 progress.json。
+  const keep = has(prefer) ? prefer : (has(saved) ? saved : '0');
+  $('#acc').value = keep;
   renderModalAccounts();
   if (page === 'accounts') renderAccPage();
 }
@@ -286,18 +300,21 @@ function renderModalAccounts() {
     box.innerHTML = '<div class="empty">账号表是空的，去「账号」页加一组</div>';
     return;
   }
-  const keep = accSelected();
+  const keep = accSelected().filter((v) => ACCS.some((r) => r.index === v));
   if (!box.dataset.bound) {
     box.dataset.bound = '1';
     box.addEventListener('change', (e) => { if (e.target && e.target.type === 'checkbox') loadModalCourses(true); });
   }
+  // 第一次打开弹窗时跟随分数页当前选的账号；不再写死默认勾 4 号。
+  const cur = $('#acc') ? $('#acc').value : '';
+  const fallback = (cur && cur !== '0' && ACCS.some((r) => String(r.index) === cur))
+    ? Number(cur) : ACCS[0].index;
   box.innerHTML = ACCS.map((r) => {
-    const on = keep.includes(r.index) || (!keep.length && r.index === 4);
+    const on = keep.length ? keep.includes(r.index) : r.index === fallback;
     return `<label><input type="checkbox" value="${r.index}"${on ? ' checked' : ''}>
       <span>[${r.index}] ${esc(r.phone)}</span>
       <span class="mono" style="margin-left:auto;color:var(--ink-3);font-size:10.5px">${r.pwd ? r.pwd.length + ' 位密码' : '空密码'}</span></label>`;
   }).join('');
-  $$('#m-accs input').forEach((i) => i.addEventListener('change', reloadCoursesForAcc));
 }
 
 function reloadCoursesForAcc() {
@@ -343,6 +360,7 @@ function renderAccPage() {
 
 let PROG = null;   // 当前展示的分数（按账号）
 let PROG_SEQ = 0;  // 换账号时丢弃上一账号的慢回包，避免串号
+let MODAL_SEQ = 0; // 拉取课程同理：快速切账号时丢弃旧账号的慢回包
 
 async function loadProgress(force) {
   const acc = $('#acc') ? ($('#acc').value || '0') : '0';
@@ -374,46 +392,76 @@ async function loadProgress(force) {
     // 切换账号/点刷新都会走这里：先占位，再真去平台读
     if (sel) sel.disabled = true;
     if (btn) { btn.disabled = true; btn.dataset.old = btn.textContent; btn.textContent = '读取中…'; }
-    if ($('#s-sub')) $('#s-sub').textContent = `正在登录平台读取账号 ${acc} 的分数…`;
+    // 先清掉上一个账号的表格，避免读取期间把别人的分数当成当前账号
+    PROG = { rows: [], file: '', at: '', acc: acc, loading: true };
+    renderScoreTable();
+    if (S) renderDash();
     toast('正在登录平台读分数，约 5~20 秒…');
+    let refreshErr = '';
     try {
       const r = await api('/api/refresh', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ what: 'progress', account: acc }),
       });
       if (seq !== PROG_SEQ) return;            // 期间又换了账号，这次结果作废
-      if (!r.ok) toast('刷新失败：' + (r.msg || '').slice(0, 120), 'bad');
+      if (!r.ok) refreshErr = (r.msg || '平台读取失败').slice(0, 120);
+    } catch (e) {
+      if (seq !== PROG_SEQ) return;
+      refreshErr = '请求失败：' + String((e && e.message) || e).slice(0, 100);
     } finally {
-      if (sel) sel.disabled = false;
-      if (btn) { btn.disabled = false; btn.textContent = btn.dataset.old || '刷新分数'; }
+      if (seq === PROG_SEQ) {
+        if (sel) sel.disabled = false;
+        if (btn) { btn.disabled = false; btn.textContent = btn.dataset.old || '刷新分数'; }
+      }
     }
+    if (refreshErr) toast('刷新失败：' + refreshErr + '（显示本地旧快照）', 'bad');
+    loadProgress.staleMsg = refreshErr;
   }
-  const d = await api('/api/progress?account=' + encodeURIComponent(acc));
+  let d = null;
+  try { d = await api('/api/progress?account=' + encodeURIComponent(acc)); } catch { d = null; }
   if (seq !== PROG_SEQ) return;
-  if (!d || !d.ok) { toast('读分数失败', 'bad'); return; }
-  PROG = { rows: d.rows || [], file: d.file || '', at: d.at || '', acc: acc };
+  if (!d || !d.ok) {
+    PROG = { rows: [], file: '', at: '', acc: acc, error: '读取本地快照失败' };
+    renderScoreTable();
+    if (S) renderDash();
+    toast('读分数失败', 'bad');
+    return;
+  }
+  PROG = { rows: d.rows || [], file: d.file || '', at: d.at || '', acc: acc, staleMsg: loadProgress.staleMsg || '' };
+  loadProgress.staleMsg = '';
   renderScoreTable();
+  if (S) renderDash();
 }
 
 function renderScoreTable() {
   if (!S) return;
-  const src = PROG ? PROG.rows : (S.courses || []);
+  const src = PROG ? (PROG.rows || []) : [];
   const cs = src || [];
+  if (PROG && PROG.loading) {
+    $('#s-table').innerHTML = `<div class="empty">正在从平台读取账号 ${esc(PROG.acc)} 的进度与分数，请稍候…</div>`;
+    $('#s-sub').textContent = `账号 ${PROG.acc} · 正在读取…`;
+    return;
+  }
   $('#s-table').innerHTML = cs.length ? `<table><thead><tr>
     <th>课程</th><th>进度</th><th>总分</th><th>视频</th><th>测验</th><th>考试</th><th>缺口</th><th></th></tr></thead><tbody>`
     + cs.map((c) => {
-      const sc = c.score == null ? 0 : c.score;
-      const gap = 90 - sc;
+      const hasScore = c.score !== null && c.score !== undefined && c.score !== '';
+      const sc = hasScore ? Number(c.score) : null;
+      const gap = sc == null ? null : 90 - sc;
+      const scoreColor = sc == null ? 'var(--ink-3)' : sc >= 90 ? 'var(--ok)' : sc >= 80 ? 'var(--warn)' : 'var(--bad)';
       return `<tr><td title="${esc(c.title)}">${esc((c.title || '').slice(0, 24))}</td>
         <td class="mono">${num(c.percent, 0)}%</td>
-        <td class="mono" style="color:${sc >= 90 ? 'var(--ok)' : sc >= 80 ? 'var(--warn)' : 'var(--bad)'};font-weight:600">${num(sc, 2)}</td>
+        <td class="mono" style="color:${scoreColor};font-weight:600">${num(sc, 2)}</td>
         <td class="mono">${num(c.video)}</td><td class="mono">${num(c.quiz)}</td><td class="mono">${num(c.exam)}</td>
-        <td class="mono" style="color:var(--ink-3)">${gap > 0 ? '-' + gap.toFixed(2) : '达标'}</td>
+        <td class="mono" style="color:var(--ink-3)">${gap == null ? '—' : (gap > 0 ? '-' + gap.toFixed(2) : '达标')}</td>
         <td>${c.courseId ? `<button class="btn sm" data-cid="${esc(c.courseId)}">刷这门</button>` : ''}</td></tr>`;
     }).join('') + '</tbody></table>' : '<div class="empty">这个账号还没有分数记录，点「刷新分数」读一次</div>';
   const who = PROG && PROG.acc && PROG.acc !== '0' ? `账号 ${PROG.acc}` : '最近一次读取';
   const from = PROG ? PROG.file : 'progress.json';
-  $('#s-sub').textContent = `来自 监视/${from} · ${who} · 最近更新 ${(PROG ? PROG.at : S.now) || ''}`.trim();
+  const stale = PROG && PROG.staleMsg ? ` · 刷新失败，显示本地旧快照（${PROG.staleMsg}）` : '';
+  $('#s-sub').textContent = (PROG && PROG.error)
+    ? `账号 ${PROG.acc} · ${PROG.error}`
+    : `来自 监视/${from || '—'} · ${who} · 最近更新 ${(PROG ? PROG.at : S.now) || '—'}${stale}`.trim();
   $$('#s-table button[data-cid]').forEach((b) => b.addEventListener('click', () => {
     openStart();
     setTimeout(() => {
@@ -424,7 +472,11 @@ function renderScoreTable() {
 }
 
 // 换账号 → 自动去平台读这个账号的最新分数（progress_<N>.json 各存一份，互不覆盖）
-if ($('#acc')) $('#acc').addEventListener('change', () => loadProgress(true));
+  if ($('#acc')) $('#acc').addEventListener('change', () => {
+    // 只有用户手动切换才记住选择，程序初始化不要覆盖上一次的真实选择。
+    try { localStorage.setItem(ACC_KEY, $('#acc').value || '0'); } catch { /* 隐私模式忽略 */ }
+    loadProgress(true);
+  });
 $('#btn-refresh').addEventListener('click', () => loadProgress(true));
 
 /* ── 答案库 ── */
@@ -543,10 +595,16 @@ $$('#seg-src button').forEach((b) => b.addEventListener('click', () => {
   $$('#seg-src button').forEach((x) => x.classList.toggle('on', x === b));
 }));
 async function loadModalCourses(force) {
+  const seq = ++MODAL_SEQ;
   const sel = accSelected();
-  const acc = sel.length ? String(sel[0]) : (ACCS[0] ? String(ACCS[0].index) : '0');
+  if (!sel.length) {
+    $('#m-courses').innerHTML = '<div class="empty">先勾选至少一个账号，再拉取课程</div>';
+    return;
+  }
+  const acc = String(sel[0]);
   $('#m-courses').innerHTML = '<div class="empty">正在读取…</div>';
   const d = await api(`/api/courses?account=${encodeURIComponent(acc)}${force ? '&force=1' : ''}`);
+  if (seq !== MODAL_SEQ) return;   // 期间又换了账号，旧回包不能覆盖新列表
   const rows = d.rows || [];
   $('#m-courses').innerHTML = rows.length
     ? rows.map((r) => {
@@ -637,11 +695,12 @@ $('#btn-acc-save').addEventListener('click', async () => {
   });
   $('#btn-acc-save').disabled = false;
   toast(d.msg || (d.ok ? '已保存' : '保存失败'), d.ok ? 'ok' : 'bad');
-  if (d.ok) loadAccounts();
+  if (d.ok) loadAccounts().then(() => loadProgress(false));
 });
 
 /* 启动时按 hash 定位；?start=1 直接弹出「开始刷课」 */
 loadAccounts().then(() => {
   if (location.hash) go(location.hash.slice(1));
+  loadProgress(false);
   if (/[?&]start=1/.test(location.search)) openStart();
 });

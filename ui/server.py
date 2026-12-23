@@ -752,34 +752,74 @@ def _phone_of(index) -> str:
     return ""
 
 
+def _account_snapshot(acc):
+    """读一个账号自己的进度快照，返回 (path, rows)；没有或归属不符返回 (None, [])。
+
+    优先 progress_<手机号>.json；退而用 progress_<索引>.json，但索引会随账号
+    增删漂移，所以文件里的 phone 与当前账号对不上时一律当没读过——宁空勿错。
+    """
+    wanted = _phone_of(acc)
+    mon = ROOT / "监视"
+    by_phone = mon / ("progress_%s.json" % wanted) if wanted else None
+    by_index = mon / ("progress_%s.json" % acc)
+    if by_phone is not None and by_phone.exists():
+        path = by_phone
+    elif by_index.exists():
+        try:
+            _probe = json.loads(by_index.read_text(encoding="utf-8")) or []
+        except (OSError, ValueError):
+            _probe = []
+        _ph = ""
+        if isinstance(_probe, list) and _probe and isinstance(_probe[0], dict):
+            _ph = str(_probe[0].get("phone") or "")
+        if _ph and wanted and _ph != wanted:
+            return None, []             # 这份是别人的数据，别拿来顶
+        path = by_index
+    else:
+        return None, []
+    rows = _read_json(path, [])
+    return path, rows if isinstance(rows, list) else []
+
+
 def progress_rows(account=None):
     """按账号读分数。
 
-    优先 progress_<手机号>.json；退而用 progress_<索引>.json，但索引会漂移，
-    所以文件里记录了 phone 且与当前账号对不上时一律当没读过——宁空勿错。
+    指定账号时只读该账号自己的快照。account 为空或 "0"（界面上的「最近一次
+    读取」）时，在所有配置账号里挑修改时间最新的有效快照，而不是永远读
+    旧的全局 progress.json——后者是早期默认账号跑出来的，没有手机号归属，
+    会给别的账号顶数。只有一份账号快照都没有时才退回全局文件。
     """
     acc = str(account or "").strip()
-    path = PROGRESS
+    path, rows = None, []
     if acc and acc != "0":
-        wanted = _phone_of(acc)
-        by_phone = ROOT / "监视" / ("progress_%s.json" % wanted) if wanted else None
-        by_index = ROOT / "监视" / ("progress_%s.json" % acc)
-        if by_phone is not None and by_phone.exists():
-            path = by_phone
-        elif by_index.exists():
-            try:
-                _probe = json.loads(by_index.read_text(encoding="utf-8")) or []
-            except (OSError, ValueError):
-                _probe = []
-            _ph = str((_probe[0].get("phone") if _probe else "") or "")
-            if _ph and wanted and _ph != wanted:
-                return [], "", ""      # 这份是别人的数据，别拿来顶
-            path = by_index
-        else:
+        path, rows = _account_snapshot(acc)
+        if path is None:
             return [], "", ""
-    rows = _read_json(path, []) or []
+    else:
+        newest = None
+        cfg = read_accounts_cfg() or {}
+        for row in cfg.get("rows") or []:
+            idx = str(row.get("index") or "").strip()
+            if not idx:
+                continue
+            p, rs = _account_snapshot(idx)
+            if p is None:
+                continue
+            try:
+                stamp = p.stat().st_mtime
+            except OSError:
+                continue
+            if newest is None or stamp > newest[0]:
+                newest = (stamp, p, rs)
+        if newest is not None:
+            _, path, rows = newest
+        else:
+            path = PROGRESS
+            rows = _read_json(path, []) or []
     out = []
     for row in rows:
+        if not isinstance(row, dict):
+            continue
         pr = row.get("progress") or {}
         out.append({
             "title": row.get("title"), "courseId": row.get("courseId"),
